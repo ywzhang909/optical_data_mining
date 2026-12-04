@@ -1,12 +1,13 @@
 #!/usr/bin/env python
 """小系统报告一键生成脚本（兼容数据错误）。
 
-运行一次即可生成两份自包含 HTML 报告、窗口统计 CSV 和运行日志。对数据错误的处理原则：
+运行一次即可生成三份自包含 HTML 报告、窗口统计 CSV、靶亮度时序统计 CSV 和运行日志。对数据错误的处理原则：
 
 * 单个试验目录解析失败：跳过并记录，继续其余试验；
 * 采集文件名时间戳无效：忽略该时间戳，其余字段照常解析；
 * 单日/单通道大气数据损坏或缓存损坏：跳过或回退原始文件，继续其余通道；
 * 大气整体不可用：仍生成总览报告，并在日志中说明协同报告缺席的原因；
+* 某次试验无帧序列或帧损坏：跳过该次亮度测量，其余试验照常统计；
 * 默认以「尽力产出」为原则返回 0；``--strict`` 下有任一异常返回 1。
 
 Usage:
@@ -23,7 +24,7 @@ from pathlib import Path
 
 from loguru import logger
 
-from . import atm, html
+from . import atm, brightness, html
 from . import report as base
 
 
@@ -144,6 +145,33 @@ def run(args: argparse.Namespace) -> int:
         else:
             record(issues, "大气数据", "全部通道无有效数据，已跳过协同报告")
 
+    if experiments:
+        days = sorted({exp.date for exp in experiments})
+        results: list[brightness.BrightnessResult] = []
+        rows: list[dict[str, object]] = []
+        try:
+            results = brightness.build(
+                experiments,
+                out_dir / ".cache" / "brightness",
+                refresh=args.refresh_brightness,
+            )
+            rows = [brightness.to_report_row(result) for result in results]
+            csv_path = brightness.write_csv(results, out_dir / "靶亮度时序统计.csv")
+            written.append(csv_path)
+            logger.info("已写出 {}（{} 次测量）", csv_path, len(results))
+        except Exception as exc:
+            record(issues, "靶亮度时序", f"统计失败（{type(exc).__name__}: {exc}）")
+        if len(results) < len(experiments):
+            logger.warning("亮度测量覆盖 {}/{} 次试验（其余无可用帧序列）", len(results), len(experiments))
+        try:
+            payload = html.parameter_report(experiments, rows, days=days, generated=generated)
+            parameter = out_dir / "03_参数与击穿关联.html"
+            parameter.write_text(payload, encoding="utf-8")
+            written.append(parameter)
+            logger.info("已写出 {}", parameter)
+        except Exception as exc:
+            record(issues, "参数关联报告", f"生成失败（{type(exc).__name__}: {exc}）")
+
     write_issues(out_dir, issues)
     write_summary(
         out_dir,
@@ -172,8 +200,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", type=Path, default=html.DEFAULT_OUT, help="报告输出目录")
     parser.add_argument("--atm-root", type=Path, default=atm.DEFAULT_ATM_ROOT, help="大气数据根目录")
     parser.add_argument("--cache-dir", type=Path, default=atm.DEFAULT_CACHE_DIR, help="大气分钟缓存目录")
-    parser.add_argument("--skip-atmosphere", action="store_true", help="只生成总览报告")
+    parser.add_argument("--skip-atmosphere", action="store_true", help="跳过大气协同报告（仍生成总览与参数关联报告）")
     parser.add_argument("--refresh-atm", action="store_true", help="忽略大气缓存重新解析")
+    parser.add_argument("--refresh-brightness", action="store_true", help="忽略亮度缓存重新测量帧序列")
     parser.add_argument("--strict", action="store_true", help="有任一数据异常即返回非零状态")
     return run(parser.parse_args(argv))
 

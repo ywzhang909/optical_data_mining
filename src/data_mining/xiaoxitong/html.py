@@ -1,12 +1,14 @@
 #!/usr/bin/env python
 """小系统试验数据的中文 HTML 报告。
 
-两份报告：
+三份报告：
 
 * ``01_试验数据总览.html``：数据规模、数据形态、试验设计矩阵、参数完备度、
   击穿行为与重复性、试验参数趋势与相关性、数据质量、全量试验清单。
 * ``02_时间与大气协同.html``：试验时间结构、大气环境背景、试验窗口与背景对比、
   击穿行为与大气要素的关联、相对试验开始时刻的滞后剖面。
+* ``03_参数与击穿关联.html``：各参数与击穿时间的静态散点、离线交互探索器、
+  击穿时间与靶亮度递增时长的对照。
 
 正文不出现原始文件名与绝对功率数值：功率一律用档位代号（标准功率 / 低功率），
 数据来源以"小系统外场试验数据"指代。所有图表为内联 SVG，报告单文件可离线打开。
@@ -21,8 +23,10 @@ from __future__ import annotations
 
 import argparse
 import html
+import json
 import math
 import re
+import zlib
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -148,6 +152,11 @@ figcaption { color: var(--muted); font-size: 13px; margin-top: 6px; }
 .tag.warn { background: #fbeee0; color: #a8631f; }
 .tag.gray { background: #eef0f2; color: #5d6b7a; }
 .appendix { font-size: 13.5px; color: #33414f; }
+.explorer { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; margin: 14px 0; }
+.explorer label { display: inline-block; margin: 0 18px 8px 0; font-size: 13px; color: #33414f; }
+.explorer select { margin-left: 6px; padding: 2px 6px; font-size: 13px; }
+.explorer input[type="checkbox"] { margin-right: 6px; }
+svg.explorer-chart { display: block; width: 100%; height: auto; margin: 10px 0 6px; }
 footer { margin-top: 48px; border-top: 1px solid var(--line); padding-top: 14px; color: var(--muted); font-size: 12.5px; }
 @media (max-width: 700px) {
   .wrap { padding: 24px 14px 60px; }
@@ -2192,6 +2201,896 @@ def synergy_report(
         footer="口径：环境值取分钟级跨探针中位；窗口与背景对比不含因果推断；功率一律以档位代号呈现。",
     )
     return payload, frame
+
+
+# --------------------------------------------------------------------------- #
+# 报告三：参数与击穿关联
+# --------------------------------------------------------------------------- #
+PARAM_SPECS: tuple[tuple[str, str, str, str], ...] = (
+    ("distance", "作用距离", "numeric", "作用距离 (m)"),
+    ("power", "功率档位", "category", ""),
+    ("direction", "入射方向", "category", ""),
+    ("material", "材料", "category", ""),
+    ("thickness", "厚度", "numeric", "厚度 (mm)"),
+    ("polish", "抛光程度", "category", ""),
+    ("shape", "光强分布（推断）", "category", ""),
+    ("rise", "亮度递增时长", "numeric", "亮度递增时长 (s)"),
+)
+
+PARAM_FIELDS = {
+    "distance": "distance_m",
+    "power": "power",
+    "direction": "direction",
+    "material": "material",
+    "thickness": "thickness_mm",
+    "polish": "polish",
+    "shape": "shape",
+    "rise": "rise",
+}
+
+PARAM_NOTES = {
+    "distance": "作用距离与批次强烈混叠：同一距离往往只出现在某一天，趋势线的方向同时包含日期、"
+    "风机与靶材的变化，不能读成距离本身的效应。",
+    "power": "功率只有“标准功率 / 低功率”两个档位，其中一档占绝大多数样本，两组的差异只能作描述，"
+    "不能当作档位效应的估计。",
+    "direction": "入射方式以正入射为主，斜入射样本很少；两组中位差既可能来自入射几何，也可能来自试验安排本身。",
+    "material": "靶材记录集中在少数批次，未记录样本仍占一定比例，材料对比只在有标注的子集上成立。",
+    "thickness": "厚度实际只有 1mm 与 2mm 两档，且与靶材、批次同步变化，散点只能看出两档的分布区间。",
+    "polish": "抛光程度几乎全部未记录，图上只剩下“未记录”一类；这是数据缺口，不是“抛光无影响”的结论。",
+    "shape": "光强分布由帧序列推断，靶面饱和时无法判定；分类来自图像判读，属于弱推断，只能提示方向。",
+    "rise": "亮度递增时长同样来自帧序列，只在有可用帧序列且质量正常的试验上取值；"
+    "它与击穿时间是两次独立读数，二者的差异值得单独复核（见第 4 节）。",
+}
+
+MISSING_HINTS = {
+    "distance": "距离文本无法解析成米数",
+    "thickness": "厚度文本无法解析成毫米数",
+    "rise": "无可用帧序列或未识别到递增段",
+}
+
+
+def _axis_label(key: str) -> str:
+    for item_key, label, _kind, axis_label in PARAM_SPECS:
+        if item_key == key:
+            return axis_label or label
+    return key
+
+
+def _to_float(value: object) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _thickness_mm(text: str) -> float | None:
+    """把 ``1mm`` / ``2 mm`` 之类的厚度文本取成毫米数值。"""
+    match = re.search(r"(\d+(?:\.\d+)?)", text or "")
+    if not match:
+        return None
+    value = float(match.group(1))
+    return value if value > 0 else None
+
+
+def _stable_unit(text: str) -> float:
+    """把标签映射到 [-1, 1) 的确定性抖动系数（跨进程稳定，不用 ``hash``）。"""
+    digest = zlib.crc32(str(text).encode("utf-8"))
+    return (digest % 2000) / 1000.0 - 1.0
+
+
+def parameter_record(exp: base.Experiment, brightness: dict[str, object] | None = None) -> dict[str, object]:
+    """把一次试验归一化成“参数—击穿”记录（静态图与交互探索器共用）。"""
+    bright = brightness or {}
+    shape = str(bright.get("shape") or "").strip() or UNKNOWN
+    quality = str(bright.get("quality") or "").strip()
+    return {
+        "exp_id": exp.exp_id,
+        "date": exp.date,
+        "power": exp.power or UNKNOWN,
+        "distance": distance_group(exp),
+        "distance_m": distance_m(exp),
+        "direction": exp.incident_direction or UNKNOWN,
+        "angle": exp.incident_angle or UNKNOWN,
+        "material": exp.material or UNKNOWN,
+        "thickness": exp.thickness or UNKNOWN,
+        "thickness_mm": _thickness_mm(exp.thickness or ""),
+        "polish": exp.polish or UNKNOWN,
+        "shape": shape,
+        "rise": _to_float(bright.get("rise")),
+        "t_cutoff": _to_float(bright.get("t_cutoff")),
+        "quality": quality or ("无帧序列" if not bright else UNKNOWN),
+        "fan": fan_group(exp),
+        "breakdown": parse_seconds(exp.breakdown or ""),
+        "frames": bool(bright),
+    }
+
+
+def category_scatter(
+    points_by_category: dict[str, list[tuple[str, float]]],
+    *,
+    title: str,
+    x_label: str,
+    y_label: str,
+    width: int = 760,
+    height: int = 260,
+    jitter: float = 0.14,
+) -> str:
+    """分类轴散点：每个类别一个整数横坐标，点按标签哈希做确定性抖动。"""
+    groups = [(name, points) for name, points in points_by_category.items() if points]
+    if not groups:
+        return ""
+    y_lo, y_hi = _nice_bounds([value for _, points in groups for _, value in points])
+    left, right, top, bottom = 56, 16, 18, 52
+    plot_w = width - left - right
+    plot_h = height - top - bottom
+
+    def py(value: float) -> float:
+        return top + plot_h * (1 - (value - y_lo) / (y_hi - y_lo))
+
+    parts = [f'<rect x="{left}" y="{top}" width="{plot_w}" height="{plot_h}" fill="#fbfcfd" stroke="#e6ebf0"/>']
+    for tick in range(5):
+        y = top + plot_h * tick / 4
+        parts.append(
+            f'<line x1="{left}" y1="{y:.1f}" x2="{left + plot_w}" y2="{y:.1f}" stroke="#e9eef3"/>'
+            f'<text x="{left - 8}" y="{y + 4:.1f}" text-anchor="end" font-size="11" fill="#5d6b7a">'
+            f"{esc(num(y_hi - (y_hi - y_lo) * tick / 4, 2))}</text>"
+        )
+    count = len(groups)
+    for index, (name, _points) in enumerate(groups):
+        center = left + plot_w * (index + 0.5) / count
+        label = name if len(name) <= 8 else name[:7] + "…"
+        parts.append(
+            f'<line x1="{center:.1f}" y1="{top}" x2="{center:.1f}" y2="{top + plot_h}" stroke="#eef2f6"/>'
+            f'<text x="{center:.1f}" y="{top + plot_h + 18}" text-anchor="middle" font-size="11" '
+            f'fill="#5d6b7a">{esc(label)}</text>'
+        )
+    for index, (name, points) in enumerate(groups):
+        color = PALETTE[index % len(PALETTE)]
+        for label, value in points:
+            x = left + plot_w * (index + 0.5 + _stable_unit(label) * jitter) / count
+            parts.append(
+                f'<circle cx="{x:.1f}" cy="{py(value):.1f}" r="4.6" fill="{color}" fill-opacity="0.85" '
+                f'stroke="#ffffff" stroke-width="1">'
+                f"<title>{esc(f'{name}｜{label}｜{value:.2f}s')}</title></circle>"
+            )
+    parts.append(
+        f'<text x="{left + plot_w / 2:.1f}" y="{height - 6}" text-anchor="middle" font-size="11.5" '
+        f'fill="#5d6b7a">{esc(x_label)}</text>'
+        f'<text x="12" y="{top + 10}" font-size="11" fill="#5d6b7a" '
+        f'transform="rotate(-90 12 {top + 10})" text-anchor="end">{esc(y_label)}</text>'
+    )
+    return _svg(width, height, "".join(parts), title)
+
+
+def reference_scatter(
+    points: list[tuple[float, float, str, str]],
+    *,
+    title: str,
+    x_label: str,
+    y_label: str,
+    width: int = 760,
+    height: int = 260,
+) -> str:
+    """两轴共用同一量程的散点图，附 y = x 参考线（用于两种读数互相印证）。"""
+    if not points:
+        return ""
+    values = [value for x_value, y_value, _label, _color in points for value in (x_value, y_value)]
+    lo, hi = _nice_bounds(values)
+    left, right, top, bottom = 56, 16, 18, 40
+    plot_w = width - left - right
+    plot_h = height - top - bottom
+
+    def px(value: float) -> float:
+        return left + plot_w * (value - lo) / (hi - lo)
+
+    def py(value: float) -> float:
+        return top + plot_h * (1 - (value - lo) / (hi - lo))
+
+    parts = [f'<rect x="{left}" y="{top}" width="{plot_w}" height="{plot_h}" fill="#fbfcfd" stroke="#e6ebf0"/>']
+    for tick in range(5):
+        y = top + plot_h * tick / 4
+        label = num(hi - (hi - lo) * tick / 4, 2)
+        parts.append(
+            f'<line x1="{left}" y1="{y:.1f}" x2="{left + plot_w}" y2="{y:.1f}" stroke="#e9eef3"/>'
+            f'<text x="{left - 8}" y="{y + 4:.1f}" text-anchor="end" font-size="11" fill="#5d6b7a">'
+            f"{esc(label)}</text>"
+        )
+        x = left + plot_w * tick / 4
+        parts.append(
+            f'<text x="{x:.1f}" y="{top + plot_h + 18}" text-anchor="middle" font-size="11" fill="#5d6b7a">'
+            f"{esc(num(lo + (hi - lo) * tick / 4, 2))}</text>"
+        )
+    parts.append(
+        f'<line x1="{px(lo):.1f}" y1="{py(lo):.1f}" x2="{px(hi):.1f}" y2="{py(hi):.1f}" '
+        f'stroke="{PALETTE[4]}" stroke-dasharray="5 4" stroke-width="1.3" opacity="0.75"/>'
+    )
+    for x_value, y_value, label, color in points:
+        parts.append(
+            f'<circle cx="{px(x_value):.1f}" cy="{py(y_value):.1f}" r="4.6" fill="{color}" '
+            f'fill-opacity="0.85" stroke="#ffffff" stroke-width="1"><title>{esc(label)}</title></circle>'
+        )
+    parts.append(
+        f'<text x="{left + plot_w / 2:.1f}" y="{height - 6}" text-anchor="middle" font-size="11.5" '
+        f'fill="#5d6b7a">{esc(x_label)}</text>'
+        f'<text x="12" y="{top + 10}" font-size="11" fill="#5d6b7a" '
+        f'transform="rotate(-90 12 {top + 10})" text-anchor="end">{esc(y_label)}</text>'
+    )
+    return _svg(width, height, "".join(parts), title)
+
+
+def _numeric_pairs(records: list[dict[str, object]], key: str) -> list[tuple[dict[str, object], float, float]]:
+    """取某数值参数的 (记录, x, 击穿时间) 三元组，缺项按对剔除。"""
+    field_name = PARAM_FIELDS[key]
+    pairs: list[tuple[dict[str, object], float, float]] = []
+    for record in records:
+        x_value = record.get(field_name)
+        y_value = record.get("breakdown")
+        if isinstance(x_value, bool) or isinstance(y_value, bool):
+            continue
+        if isinstance(x_value, (int, float)) and isinstance(y_value, (int, float)):
+            pairs.append((record, float(x_value), float(y_value)))
+    return pairs
+
+
+def _category_groups(records: list[dict[str, object]], key: str) -> dict[str, list[tuple[str, float]]]:
+    field_name = PARAM_FIELDS[key]
+    groups: dict[str, list[tuple[str, float]]] = defaultdict(list)
+    for record in records:
+        y_value = record.get("breakdown")
+        if isinstance(y_value, bool) or not isinstance(y_value, (int, float)):
+            continue
+        groups[str(record.get(field_name) or UNKNOWN)].append((str(record["exp_id"]), float(y_value)))
+    return dict(groups)
+
+
+def _category_order(groups: dict[str, list[tuple[str, float]]]) -> list[str]:
+    """样本多的类别在前，“未记录”固定放最后。"""
+    return sorted(groups, key=lambda name: (name == UNKNOWN, -len(groups[name]), name))
+
+
+def _json_block(payload: list[dict[str, object]]) -> str:
+    text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    return text.replace("<", "\\u003c")
+
+
+EXPLORER_JS = """
+(function () {
+  "use strict";
+  var dataNode = document.getElementById("px-data");
+  var svg = document.getElementById("px-svg");
+  var summary = document.getElementById("px-summary");
+  if (!dataNode || !svg) { return; }
+  var records = [];
+  try { records = JSON.parse(dataNode.textContent || "[]"); }
+  catch (err) { records = []; }
+  if (!records) { records = []; }
+  var xSel = document.getElementById("px-x");
+  var daySel = document.getElementById("px-day");
+  var distSel = document.getElementById("px-distance");
+  var numOnly = document.getElementById("px-numeric-only");
+  var SPECS = {
+    distance: { label: "作用距离 (m)", kind: "number" },
+    power: { label: "功率档位", kind: "category" },
+    direction: { label: "入射方向", kind: "category" },
+    material: { label: "材料", kind: "category" },
+    thickness: { label: "厚度 (mm)", kind: "number" },
+    polish: { label: "抛光程度", kind: "category" },
+    shape: { label: "光强分布（推断）", kind: "category" },
+    rise: { label: "亮度递增时长 (s)", kind: "number" }
+  };
+  var W = 760, H = 320, LEFT = 68, RIGHT = 18, TOP = 20, BOTTOM = 58;
+  var PLOT_W = W - LEFT - RIGHT, PLOT_H = H - TOP - BOTTOM, JITTER = 0.14;
+
+  function esc(text) {
+    return String(text).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  }
+  function fixed(value, digits) {
+    var text = Number(value).toFixed(digits);
+    if (text === "-0.00") { text = "0.00"; }
+    return text;
+  }
+  function unitHash(text) {
+    var value = String(text), hash = 2166136261, index;
+    for (index = 0; index < value.length; index += 1) {
+      hash ^= value.charCodeAt(index);
+      hash = (hash * 16777619) >>> 0;
+    }
+    return ((hash % 2000) / 1000) - 1;
+  }
+  function ranks(values) {
+    var order = [], result = new Array(values.length), i, j, k, avg;
+    for (i = 0; i < values.length; i += 1) { order.push(i); }
+    order.sort(function (a, b) { return values[a] - values[b]; });
+    i = 0;
+    while (i < order.length) {
+      j = i;
+      while (j + 1 < order.length && values[order[j + 1]] === values[order[i]]) { j += 1; }
+      avg = (i + j) / 2 + 1;
+      for (k = i; k <= j; k += 1) { result[order[k]] = avg; }
+      i = j + 1;
+    }
+    return result;
+  }
+  function pearson(xs, ys) {
+    var n = xs.length, i, sx = 0, sy = 0, mx, my, cov = 0, vx = 0, vy = 0;
+    if (n < 2) { return null; }
+    for (i = 0; i < n; i += 1) { sx += xs[i]; sy += ys[i]; }
+    mx = sx / n;
+    my = sy / n;
+    for (i = 0; i < n; i += 1) {
+      cov += (xs[i] - mx) * (ys[i] - my);
+      vx += (xs[i] - mx) * (xs[i] - mx);
+      vy += (ys[i] - my) * (ys[i] - my);
+    }
+    if (vx <= 0 || vy <= 0) { return null; }
+    return cov / Math.sqrt(vx * vy);
+  }
+  function spearman(xs, ys) { return pearson(ranks(xs), ranks(ys)); }
+  function leastSquares(xs, ys) {
+    var n = xs.length, i, sx = 0, sy = 0, mx, my, num = 0, den = 0, slope;
+    if (n < 3) { return null; }
+    for (i = 0; i < n; i += 1) { sx += xs[i]; sy += ys[i]; }
+    mx = sx / n;
+    my = sy / n;
+    for (i = 0; i < n; i += 1) {
+      num += (xs[i] - mx) * (ys[i] - my);
+      den += (xs[i] - mx) * (xs[i] - mx);
+    }
+    if (den <= 0) { return null; }
+    slope = num / den;
+    return { slope: slope, intercept: my - slope * mx };
+  }
+  function bounds(values) {
+    var i, lo, hi, gap, pad;
+    if (!values.length) { return [0, 1]; }
+    lo = values[0];
+    hi = values[0];
+    for (i = 1; i < values.length; i += 1) {
+      if (values[i] < lo) { lo = values[i]; }
+      if (values[i] > hi) { hi = values[i]; }
+    }
+    if (lo === hi) { pad = Math.abs(lo) * 0.1 || 1; return [lo - pad, hi + pad]; }
+    gap = (hi - lo) * 0.08;
+    return [lo - gap, hi + gap];
+  }
+  function median(values) {
+    var sorted, mid;
+    if (!values.length) { return null; }
+    sorted = values.slice().sort(function (a, b) { return a - b; });
+    mid = Math.floor(sorted.length / 2);
+    if (sorted.length % 2) { return sorted[mid]; }
+    return (sorted[mid - 1] + sorted[mid]) / 2;
+  }
+  function tooltip(record, xText) {
+    var text = record.id + "｜" + xText + "｜击穿时间 " + fixed(record.y, 2) + " s";
+    if (typeof record.rise === "number") {
+      text += "｜亮度递增 " + fixed(record.rise, 2) + " s";
+    }
+    return text;
+  }
+  function background() {
+    return '<rect x="' + LEFT + '" y="' + TOP + '" width="' + PLOT_W + '" height="' + PLOT_H +
+      '" fill="#fbfcfd" stroke="#e6ebf0"/>';
+  }
+  function paint(xLabel, xTicks, yDomain, extra, circles) {
+    var parts = [background()], step, gy, label;
+    for (step = 0; step < 5; step += 1) {
+      gy = TOP + PLOT_H * step / 4;
+      label = yDomain[1] - (yDomain[1] - yDomain[0]) * step / 4;
+      parts.push('<line x1="' + LEFT + '" y1="' + gy.toFixed(1) + '" x2="' + (LEFT + PLOT_W) +
+        '" y2="' + gy.toFixed(1) + '" stroke="#e9eef3"/>');
+      parts.push('<text x="' + (LEFT - 8) + '" y="' + (gy + 4).toFixed(1) +
+        '" text-anchor="end" font-size="11" fill="#5d6b7a">' + esc(fixed(label, 2)) + "</text>");
+    }
+    for (step = 0; step < xTicks.length; step += 1) {
+      parts.push('<line x1="' + xTicks[step].at.toFixed(1) + '" y1="' + TOP + '" x2="' +
+        xTicks[step].at.toFixed(1) + '" y2="' + (TOP + PLOT_H) + '" stroke="#eef2f6"/>');
+      parts.push('<text x="' + xTicks[step].at.toFixed(1) + '" y="' + (TOP + PLOT_H + 18) +
+        '" text-anchor="middle" font-size="10.5" fill="#5d6b7a">' + esc(xTicks[step].text) + "</text>");
+    }
+    if (extra) { parts.push(extra); }
+    for (step = 0; step < circles.length; step += 1) { parts.push(circles[step]); }
+    parts.push('<text x="' + (LEFT + PLOT_W / 2).toFixed(1) + '" y="' + (H - 8) +
+      '" text-anchor="middle" font-size="11.5" fill="#5d6b7a">' + esc(xLabel) + "</text>");
+    parts.push('<text x="12" y="' + (TOP + 10) + '" font-size="11" fill="#5d6b7a" transform="rotate(-90 ' +
+      '12 ' + (TOP + 10) + ')" text-anchor="end">击穿时间 (s)</text>');
+    svg.innerHTML = parts.join("");
+  }
+  function emptyState(spec, shown) {
+    svg.innerHTML = background() +
+      '<text x="' + (LEFT + PLOT_W / 2) + '" y="' + (TOP + PLOT_H / 2) +
+      '" text-anchor="middle" font-size="13" fill="#5d6b7a">当前筛选下没有可用于「' +
+      esc(spec.label) + '」的样本</text>' +
+      '<text x="' + (LEFT + PLOT_W / 2) + '" y="' + (TOP + PLOT_H / 2 + 22) +
+      '" text-anchor="middle" font-size="12" fill="#8a97a5">记录数 ' + shown + '</text>';
+    if (summary) { summary.textContent = "当前筛选下样本为 0（记录数 " + shown + "）。"; }
+  }
+  function drawNumeric(rows, spec) {
+    var pts = [], missing = [], i, xs = [], ys = [], circles = [], trend = null, xd, yd, ticks, fit;
+    var sx, sy, step, x1, x2, y1, y2, rho, bits;
+    for (i = 0; i < rows.length; i += 1) {
+      if (typeof rows[i].rec.y === "number") { pts.push(rows[i]); } else { missing.push(rows[i]); }
+    }
+    if (!pts.length) { emptyState(spec, rows.length); return; }
+    for (i = 0; i < pts.length; i += 1) { xs.push(pts[i].x); ys.push(pts[i].rec.y); }
+    xd = bounds(xs);
+    yd = bounds(ys);
+    sx = function (value) { return LEFT + PLOT_W * (value - xd[0]) / (xd[1] - xd[0]); };
+    sy = function (value) { return TOP + PLOT_H * (1 - (value - yd[0]) / (yd[1] - yd[0])); };
+    ticks = [];
+    for (step = 0; step < 5; step += 1) {
+      ticks.push({ at: LEFT + PLOT_W * step / 4, text: fixed(xd[0] + (xd[1] - xd[0]) * step / 4, 1) });
+    }
+    fit = leastSquares(xs, ys);
+    if (fit) {
+      x1 = xd[0];
+      x2 = xd[1];
+      y1 = fit.slope * x1 + fit.intercept;
+      y2 = fit.slope * x2 + fit.intercept;
+      trend = '<line x1="' + sx(x1).toFixed(1) + '" y1="' + sy(y1).toFixed(1) + '" x2="' +
+        sx(x2).toFixed(1) + '" y2="' + sy(y2).toFixed(1) +
+        '" stroke="#2f6f9f" stroke-dasharray="5 4" stroke-width="1.4" opacity="0.8"/>';
+    }
+    for (i = 0; i < pts.length; i += 1) {
+      circles.push('<circle cx="' + sx(pts[i].x).toFixed(1) + '" cy="' + sy(pts[i].rec.y).toFixed(1) +
+        '" r="4.6" fill="#2f6f9f" fill-opacity="0.85" stroke="#ffffff" stroke-width="1"><title>' +
+        esc(tooltip(pts[i].rec, spec.label + " " + fixed(pts[i].x, 2))) + "</title></circle>");
+    }
+    for (i = 0; i < missing.length; i += 1) {
+      circles.push('<circle cx="' + sx(missing[i].x).toFixed(1) + '" cy="' + (TOP + PLOT_H - 1) +
+        '" r="4" fill="none" stroke="#8a97a5" stroke-width="1"><title>' +
+        esc(missing[i].rec.id + "｜" + spec.label + " " + fixed(missing[i].x, 2) + "｜击穿时间未记录") +
+        "</title></circle>");
+    }
+    paint(spec.label, ticks, yd, trend, circles);
+    rho = xs.length >= 6 ? spearman(xs, ys) : null;
+    bits = ["样本 " + pts.length + " 个"];
+    if (rho !== null && isFinite(rho)) { bits.push("Spearman ρ = " + fixed(rho, 2)); }
+    else if (pts.length >= 2) { bits.push("数值对不足 6 组，不计算 ρ"); }
+    if (missing.length) { bits.push("另有 " + missing.length + " 个样本击穿时间未记录（空心点）"); }
+    bits.push("ρ 为描述性统计，仅供批次内参考");
+    if (summary) { summary.textContent = bits.join("；") + "。"; }
+  }
+  function drawCategory(rows, spec) {
+    var names = [], counts = {}, values = {}, missing = [], i, name, step, text, ys = [], xd, yd, sx, sy;
+    var ticks = [], centres = {}, circles = [], groups = [], totals = 0, middle, bits;
+    for (i = 0; i < rows.length; i += 1) {
+      name = String(rows[i].x);
+      if (!counts[name]) { counts[name] = 0; names.push(name); }
+      counts[name] += 1;
+      if (typeof rows[i].rec.y === "number") {
+        if (!values[name]) { values[name] = []; }
+        values[name].push(rows[i].rec.y);
+      } else {
+        missing.push(rows[i]);
+      }
+    }
+    if (!names.length) { emptyState(spec, rows.length); return; }
+    names.sort(function (a, b) {
+      var am = a === "未记录" ? 1 : 0, bm = b === "未记录" ? 1 : 0;
+      if (am !== bm) { return am - bm; }
+      if (counts[b] !== counts[a]) { return counts[b] - counts[a]; }
+      return a < b ? -1 : 1;
+    });
+    for (step = 0; step < names.length; step += 1) {
+      centres[names[step]] = step;
+      text = names[step];
+      if (text.length > 6) { text = text.slice(0, 5) + "…"; }
+      ticks.push({ at: LEFT + PLOT_W * (step + 0.5) / names.length, text: text });
+    }
+    for (i = 0; i < rows.length; i += 1) {
+      if (typeof rows[i].rec.y === "number") { ys.push(rows[i].rec.y); }
+    }
+    yd = bounds(ys);
+    sy = function (value) { return TOP + PLOT_H * (1 - (value - yd[0]) / (yd[1] - yd[0])); };
+    sx = function (index, label) {
+      return LEFT + PLOT_W * (index + 0.5 + unitHash(label) * JITTER) / names.length;
+    };
+    for (i = 0; i < rows.length; i += 1) {
+      if (typeof rows[i].rec.y !== "number") { continue; }
+      circles.push('<circle cx="' + sx(centres[String(rows[i].x)], rows[i].rec.id).toFixed(1) +
+        '" cy="' + sy(rows[i].rec.y).toFixed(1) + '" r="4.6" fill="#2f6f9f" fill-opacity="0.85" ' +
+        'stroke="#ffffff" stroke-width="1"><title>' + esc(tooltip(rows[i].rec, String(rows[i].x))) +
+        "</title></circle>");
+    }
+    for (i = 0; i < missing.length; i += 1) {
+      circles.push('<circle cx="' + sx(centres[String(missing[i].x)], missing[i].rec.id).toFixed(1) +
+        '" cy="' + (TOP + PLOT_H - 1) +
+        '" r="4" fill="none" stroke="#8a97a5" stroke-width="1"><title>' +
+        esc(missing[i].rec.id + "｜" + String(missing[i].x) + "｜击穿时间未记录") + "</title></circle>");
+    }
+    paint(spec.label, ticks, yd, "", circles);
+    for (step = 0; step < names.length; step += 1) {
+      middle = values[names[step]] ? median(values[names[step]]) : null;
+      totals += counts[names[step]];
+      groups.push(names[step] + " " + (middle === null ? "无数值击穿" : fixed(middle, 2) + "s") +
+        "（n=" + (values[names[step]] ? values[names[step]].length : 0) + "）");
+    }
+    bits = ["样本 " + totals + " 个", "各组击穿时间中位：" + groups.join("、"), "分类轴不计算相关系数"];
+    if (missing.length) { bits.push("另有 " + missing.length + " 个样本击穿时间未记录"); }
+    if (summary) { summary.textContent = bits.join("；") + "。"; }
+  }
+  function render() {
+    var key = xSel ? xSel.value : "distance";
+    var spec = SPECS[key] || SPECS.distance;
+    var day = daySel ? daySel.value : "";
+    var dist = distSel ? distSel.value : "";
+    var numericOnly = !!(numOnly && numOnly.checked);
+    var rows = [], i, record, value;
+    for (i = 0; i < records.length; i += 1) {
+      record = records[i];
+      if (!record) { continue; }
+      if (day && record.date !== day) { continue; }
+      if (dist && String(record.distance) !== dist) { continue; }
+      value = record[key];
+      if (spec.kind === "number") {
+        if (typeof value !== "number" || !isFinite(value)) { continue; }
+      } else if (value === null || value === undefined || value === "") {
+        value = "未记录";
+      }
+      if ((record.y === null || record.y === undefined) && numericOnly) { continue; }
+      rows.push({ rec: record, x: value });
+    }
+    if (!records.length) { emptyState(spec, 0); return; }
+    if (spec.kind === "number") { drawNumeric(rows, spec); } else { drawCategory(rows, spec); }
+  }
+  function bind(node, handler) {
+    if (!node) { return; }
+    if (node.addEventListener) { node.addEventListener("change", handler, false); }
+    else { node.onchange = handler; }
+  }
+  bind(xSel, render);
+  bind(daySel, render);
+  bind(distSel, render);
+  bind(numOnly, render);
+  render();
+})();
+"""
+
+
+def parameter_report(
+    experiments: list[base.Experiment],
+    brightness_rows: list[dict[str, object]],
+    *,
+    days: list[str],
+    generated: datetime,
+) -> str:
+    """参数—击穿关联报告：静态散点、离线交互探索器、亮度时长对照。"""
+    experiments = sorted(experiments, key=lambda exp: (exp.date, exp.seq, exp.exp_id))
+    brightness_index = {str(row.get("exp_id")): row for row in brightness_rows if row.get("exp_id")}
+    records = [parameter_record(exp, brightness_index.get(exp.exp_id)) for exp in experiments]
+    total = len(records)
+    with_frames = sum(1 for record in records if record["frames"])
+    decided_shape = sum(1 for record in records if str(record["shape"]) in ("高斯倾向", "平顶倾向"))
+    undecided_shape = sum(1 for record in records if str(record["shape"]) == "无法判定")
+    breakdown_ok = sum(1 for record in records if isinstance(record["breakdown"], float))
+    censored = sum(1 for exp in experiments if (exp.breakdown or "").strip() and parse_seconds(exp.breakdown) is None)
+    rise_ok = sum(1 for record in records if isinstance(record["rise"], float))
+    cutoff_ok = sum(1 for record in records if isinstance(record["t_cutoff"], float))
+
+    def filled(field_name: str) -> int:
+        return sum(1 for record in records if record.get(field_name) not in (None, "", UNKNOWN))
+
+    def missing_text(count: int, note: str = "") -> str:
+        return f"{count}（{note}）" if note else str(count)
+
+    body: list[str] = []
+    body.append(
+        '<div class="callout">口径：功率只以档位代号（标准功率 / 低功率）出现，不出现绝对功率数值；'
+        "击穿时间取参数表记录值，未击穿/难以观测的文本按右删失处理、不计入数值统计；"
+        "亮度相关的量全部来自靶面帧序列的图像推断。所有统计都是描述性的：样本量小、"
+        "未做多重比较校正、试验条件随批次成组变化，本报告不给出因果结论。</div>"
+    )
+    body.append(
+        '<div class="toc"><strong>目录</strong><ol>'
+        '<li><a href="#p1">数据覆盖与口径</a></li>'
+        '<li><a href="#p2">各参数与击穿时间的关系（静态散点）</a></li>'
+        '<li><a href="#p3">交互式探索器</a></li>'
+        '<li><a href="#p4">击穿时间与靶亮度递增时长的对照</a></li>'
+        '<li><a href="#p5">小结与局限</a></li>'
+        "</ol></div>"
+    )
+
+    # ---- 1. 覆盖与口径 ----
+    body.append('<h2 id="p1">1. 数据覆盖与口径</h2>')
+    body.append(
+        "<p>本报告只用两路数据：试验参数表与靶面帧序列的亮度分析结果，按试验编号对齐，"
+        f"共 {total} 次试验。参数表中“入射角度”“抛光程度”本次全部为空，“材料”“厚度”只在部分批次记录；"
+        "“光强分布”由帧序列推断，靶面饱和时多数无法判定；“亮度递增时长”只有存在可用帧序列的试验才能取到。"
+        "因此每张图的样本量不同，缺项一律按“未记录”处理，不插补、不推测。</p>"
+    )
+    coverage_rows = [
+        ["功率档位", filled("power"), total - filled("power"), "记录值（档位代号）"],
+        ["作用距离", filled("distance_m"), missing_text(total - filled("distance_m"), "含同日推断"), "记录值"],
+        ["入射方向", filled("direction"), total - filled("direction"), "记录值"],
+        ["入射角度", filled("angle"), total - filled("angle"), "记录值"],
+        ["材料", filled("material"), total - filled("material"), "记录值"],
+        ["厚度", filled("thickness_mm"), missing_text(total - filled("thickness_mm"), "文本→毫米"), "记录值"],
+        ["抛光程度", filled("polish"), total - filled("polish"), "记录值"],
+        [
+            "光强分布（推断）",
+            decided_shape,
+            missing_text(total - decided_shape, f"无帧序列 {total - with_frames} / 无法判定 {undecided_shape}"),
+            "图像推断",
+        ],
+        ["亮度递增时长", rise_ok, missing_text(total - rise_ok, f"其中无帧序列 {total - with_frames}"), "图像推断"],
+        ["亮度截止时刻", cutoff_ok, missing_text(total - cutoff_ok, f"其中无帧序列 {total - with_frames}"), "图像推断"],
+        ["击穿时间", breakdown_ok, missing_text(total - breakdown_ok, f"含文本记录 {censored}"), "记录值"],
+        ["风机配置", filled("fan"), total - filled("fan"), "记录值"],
+    ]
+    body.append(
+        table(
+            ["字段", "有效数", "缺失/未记录", "来源"],
+            coverage_rows,
+            numeric={1},
+            caption="各字段的有效样本与缺失情况（相对全部试验）",
+            compact=True,
+        )
+    )
+    if not brightness_rows:
+        body.append(
+            '<p class="note">本次未提供亮度序列分析结果：光强分布与亮度相关的两列全部按“无帧序列”处理，'
+            "对应图表保留坐标轴与说明但不绘制数据点。</p>"
+        )
+    body.append(
+        '<p class="note">统计口径：ρ 为 Spearman 秩相关，至少 6 对样本才计算；数值型参数另给最小二乘趋势线，'
+        "只用于描述点的走向。分类参数只给各组中位与样本量，不做显著性检验。"
+        "同一批试验在不同参数上反复比较却未做多重比较校正，任一较大的 ρ 都可能只是抽样波动。</p>"
+    )
+
+    # ---- 2. 静态散点 ----
+    body.append('<h2 id="p2">2. 各参数与击穿时间的关系（静态散点）</h2>')
+    body.append(
+        "<p>每个参数配一张散点图，纵轴一律为击穿时间；数值型参数的虚线为最小二乘趋势，"
+        "分类参数按类别排布并对同类别内的点做小幅抖动以免重叠。图注给出样本量，"
+        "样本不少于 6 对时附 Spearman ρ 与 p 值，均为描述性统计。</p>"
+    )
+    stat_rows: list[list[object]] = []
+    for key, label, kind, axis_label in PARAM_SPECS:
+        if kind == "numeric":
+            pairs = _numeric_pairs(records, key)
+            if not pairs:
+                hint = MISSING_HINTS.get(key, "无可用数值")
+                body.append(f'<p class="note">{esc(label)}：全部试验均无可用数值（{esc(hint)}），本节不出图。</p>')
+                stat_rows.append([label, "数值", 0, "无可用数值"])
+                continue
+            xs = [item[1] for item in pairs]
+            ys = [item[2] for item in pairs]
+            points = [
+                (
+                    x_value,
+                    y_value,
+                    f"{record['exp_id']}｜{record['power']}｜{axis_label} {num(x_value, 2)}｜击穿 {num(y_value, 2)}s",
+                    PALETTE[position % len(PALETTE)],
+                )
+                for position, (record, x_value, y_value) in enumerate(pairs)
+            ]
+            result = _spearman(xs, ys)
+            caption = f"{label}：n = {len(xs)}；纵轴为击穿时间 (s)。"
+            if result is not None:
+                caption += f"Spearman ρ = {num(result[0], 3)}，{p_phrase(result[1])}。"
+                stat_cell = f"ρ = {num(result[0], 3)}；{p_phrase(result[1])}"
+            else:
+                caption += "有效样本不足 6 对，不计算 ρ。"
+                stat_cell = "样本不足"
+            body.append(
+                figure(
+                    scatter(
+                        points,
+                        title=f"{label}与击穿时间",
+                        x_label=axis_label,
+                        y_label="击穿时间 (s)",
+                        trend=linear_trend(xs, ys),
+                    ),
+                    caption,
+                )
+            )
+            stat_rows.append([label, "数值", len(xs), stat_cell])
+        else:
+            groups = _category_groups(records, key)
+            if not groups:
+                body.append(f'<p class="note">{esc(label)}：没有同时具备该类别与数值击穿时间的样本，本节不出图。</p>')
+                stat_rows.append([label, "分类", 0, "无可用数值"])
+                continue
+            order = _category_order(groups)
+            group_total = sum(len(groups[name]) for name in order)
+            medians = "；".join(
+                f"{name} {num(median_or_none([value for _, value in groups[name]]), 2)}s（n={len(groups[name])}）"
+                for name in order
+            )
+            body.append(
+                figure(
+                    category_scatter(
+                        {name: groups[name] for name in order},
+                        title=f"{label}与击穿时间",
+                        x_label=label,
+                        y_label="击穿时间 (s)",
+                    ),
+                    f"{label}：n = {group_total}；各组击穿时间中位——{medians}。",
+                )
+            )
+            stat_rows.append([label, "分类", group_total, f"中位 {medians}"])
+        body.append(f'<p class="note">{esc(PARAM_NOTES[key])}</p>')
+    body.append(
+        table(
+            ["参数", "类型", "n", "统计量"],
+            stat_rows,
+            numeric={2},
+            caption="各参数与击穿时间的描述性统计量（数值型给 ρ，分类型给各组中位）",
+            compact=True,
+        )
+    )
+
+    # ---- 3. 交互式探索器 ----
+    body.append('<h2 id="p3">3. 交互式探索器</h2>')
+    body.append(
+        "<p>探索器与第 2 节使用同一批记录，可以在浏览器里改换横轴参数与筛选条件。"
+        "数据与脚本全部内嵌在本文件中，运行时不访问网络，也不含原始文件名；"
+        "选定数值型横轴时画最小二乘趋势线并给出 Spearman ρ（不提供 p 值）。</p>"
+    )
+    x_options = "".join(f'<option value="{esc(key)}">{esc(_axis_label(key))}</option>' for key, *_rest in PARAM_SPECS)
+    day_options = '<option value="">全部日期</option>' + "".join(
+        f'<option value="{esc(day)}">{esc(f"{day[:4]}-{day[4:6]}-{day[6:]}")}</option>' for day in days
+    )
+    distance_values = sorted(
+        {float(record["distance_m"]) for record in records if isinstance(record["distance_m"], float)}
+    )
+    distance_options = '<option value="">全部距离</option>' + "".join(
+        f'<option value="{esc(str(int(value)) if value == int(value) else str(value))}">{esc(num(value, 0))} m</option>'
+        for value in distance_values
+    )
+    body.append(
+        '<div class="explorer">'
+        f'<label for="px-x">X 轴参数<select id="px-x">{x_options}</select></label>'
+        f'<label for="px-day">日期<select id="px-day">{day_options}</select></label>'
+        f'<label for="px-distance">作用距离<select id="px-distance">{distance_options}</select></label>'
+        '<label for="px-numeric-only"><input type="checkbox" id="px-numeric-only">仅显示有数值击穿</label>'
+        "</div>"
+    )
+    body.append(
+        '<svg id="px-svg" class="explorer-chart" viewBox="0 0 760 320" role="img" '
+        'aria-label="参数与击穿时间的交互散点图">'
+        '<rect x="68" y="20" width="674" height="242" fill="#fbfcfd" stroke="#e6ebf0"/>'
+        '<text x="405" y="150" text-anchor="middle" font-size="13" fill="#5d6b7a">'
+        "交互图表需要启用 JavaScript；静态结果见第 2 节。</text></svg>"
+    )
+    body.append('<div id="px-summary" class="note">交互式摘要将在页面脚本运行后显示。</div>')
+    body.append(
+        '<noscript><p class="note">当前浏览器未启用 JavaScript：探索器保持空白，'
+        "请使用第 2 节的静态散点图与本节末尾的统计表。</p></noscript>"
+    )
+    explorer_rows = [
+        {
+            "id": record["exp_id"],
+            "date": record["date"],
+            "distance": record["distance_m"],
+            "power": record["power"],
+            "direction": record["direction"],
+            "material": record["material"],
+            "thickness": record["thickness_mm"],
+            "polish": record["polish"],
+            "shape": record["shape"],
+            "fan": record["fan"],
+            "y": record["breakdown"],
+            "rise": record["rise"],
+        }
+        for record in records
+    ]
+    body.append(f'<script id="px-data" type="application/json">{_json_block(explorer_rows)}</script>')
+    body.append(f"<script>{EXPLORER_JS}</script>")
+
+    # ---- 4. 亮度递增时长对照 ----
+    body.append('<h2 id="p4">4. 击穿时间与靶亮度递增时长的对照</h2>')
+    body.append(
+        "<p>击穿时间来自参数表的人工记录，亮度递增时长来自帧序列的自动判读，两者是彼此独立的两次读数。"
+        "若二者接近，说明两次读数可以互相印证；若相差较大，则至少有一次需要人工复核。"
+        "需要注意靶面饱和会把亮度曲线削平、使自动判读的递增段偏短，"
+        "因此“递增时长明显小于击穿时间”更可能是饱和导致的截断，而不是物理上的提前击穿。</p>"
+    )
+    paired = [
+        (
+            float(record["rise"]),
+            float(record["breakdown"]),
+            f"{record['exp_id']}｜递增 {num(float(record['rise']), 2)}s｜击穿 {num(float(record['breakdown']), 2)}s",
+            PALETTE[position % len(PALETTE)],
+        )
+        for position, record in enumerate(records)
+        if isinstance(record["rise"], float) and isinstance(record["breakdown"], float)
+    ]
+    if paired:
+        paired_x = [item[0] for item in paired]
+        paired_y = [item[1] for item in paired]
+        result = _spearman(paired_x, paired_y)
+        caption = f"n = {len(paired)}；横轴为亮度递增时长，纵轴为击穿时间，虚线为 y = x。"
+        if result is not None:
+            caption += f"Spearman ρ = {num(result[0], 3)}，{p_phrase(result[1])}。"
+        else:
+            caption += "有效样本不足 6 对，不计算 ρ。"
+        body.append(
+            figure(
+                reference_scatter(
+                    paired,
+                    title="亮度递增时长与击穿时间",
+                    x_label="亮度递增时长 (s)",
+                    y_label="击穿时间 (s)",
+                ),
+                caption,
+            )
+        )
+    else:
+        body.append('<p class="note">没有同时具备亮度递增时长与数值击穿时间的试验，本节不出图。</p>')
+    normal_rows = [
+        [
+            record["exp_id"],
+            num(record["breakdown"], 2),
+            num(record["t_cutoff"], 2),
+            num(record["rise"], 2),
+            record["quality"],
+        ]
+        for record in records
+        if record["quality"] == "正常"
+    ]
+    if normal_rows:
+        body.append(
+            table(
+                ["编号", "击穿时间 (s)", "亮度截止时刻 (s)", "递增时长 (s)", "质量"],
+                normal_rows,
+                numeric={1, 2, 3},
+                caption="质量正常样本的两次读数对照（递增时长与截止时刻同为帧序列口径）",
+                compact=True,
+            )
+        )
+    else:
+        body.append('<p class="note">本次没有质量正常的亮度判读结果，对照表为空。</p>')
+    body.append(
+        '<p class="note">若递增时长与击穿时间存在系统性偏离（例如递增时长普遍更短），'
+        "应先怀疑饱和截断、曝光与帧率设置，而不是直接修改击穿时间；"
+        "个别样本的次序颠倒则应回到原始帧序列逐帧复核。</p>"
+    )
+
+    # ---- 5. 小结 ----
+    body.append('<h2 id="p5">5. 小结与局限</h2>')
+    power_counter = Counter(str(record["power"]) for record in records)
+    power_name, power_count = power_counter.most_common(1)[0] if power_counter else ("—", 0)
+    bullets = [
+        f"功率档位只有“{power_name}”占据 {power_count}/{total} 次试验，另一档位样本极少，"
+        "功率对击穿时间的作用在本批数据中不可识别。",
+        "作用距离与试验日期、批次高度混叠：某个距离往往只在某一天出现，"
+        "任何“距离效应”都同时包含日期、风机与靶材的变化。",
+        "入射角度、抛光程度两列全部缺失，材料与厚度只覆盖部分批次；这些维度目前只能作为待补测项。",
+        f"光强分布由帧序列推断，其中仅 {decided_shape}/{total} 次能判定，"
+        "多数因靶面饱和无法判定，属于弱推断，不足以支撑分组统计以外的推断。",
+        f"有效击穿时间 {breakdown_ok}/{total} 次、亮度递增时长 {rise_ok}/{total} 次，"
+        "同时具备两者的样本更少，任何相关系数都只能看作方向性提示。",
+        "本报告不做因果结论：即使某个参数的 ρ 较大，也可能只是批次安排的副产品。",
+    ]
+    body.append("<ul>" + "".join(f"<li>{esc(text)}</li>" for text in bullets) + "</ul>")
+    body.append(
+        '<div class="callout warn"><strong>局限</strong>：'
+        "① 样本量小且分组不均，p 值未做多重比较校正；"
+        "② 参数缺失无法补测，缺失本身可能与批次相关，从而带来选择偏差；"
+        "③ 亮度相关的量由图像推断，受曝光、帧率与靶面饱和影响；"
+        "④ 试验条件不是随机分配，参数之间高度混叠。"
+        "</div>"
+    )
+    body.append(
+        f'<p class="note">报告由 {esc(GENERATED_BY)} 生成于 {esc(generated.strftime("%Y-%m-%d %H:%M"))}；'
+        "图表与交互脚本全部内联，可离线打开与打印。数据来源以小系统外场试验数据指代，正文不含原始文件名。</p>"
+    )
+
+    subtitle = (
+        f"{'、'.join(days)}｜{len(experiments)} 次试验｜{with_frames} 次有亮度帧序列｜"
+        f"生成于 {generated.strftime('%Y-%m-%d %H:%M')}"
+    )
+    return document(
+        "小系统试验参数与击穿关联",
+        esc(subtitle),
+        "".join(body),
+        footer="口径：功率一律以档位代号呈现；击穿时间仅在数值子集上统计；参数缺失按“未记录”处理，不猜补。",
+    )
 
 
 # --------------------------------------------------------------------------- #

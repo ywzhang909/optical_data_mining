@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import json
+import re
 from collections import Counter
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -273,3 +275,186 @@ def test_p_text_is_safe_in_html() -> None:
     assert html.p_phrase(0.0005) == "p 低于 0.001"
     assert html.p_phrase(0.016) == "p = 0.016"
     assert "<" not in html.p_text(0.0005)
+
+
+# --------------------------------------------------------------------------- #
+# 报告三：参数与击穿关联
+# --------------------------------------------------------------------------- #
+PARAM_SPECS = [
+    # (日期, 功率档位, 作用距离, 入射方向, 材料, 厚度, 击穿时间)
+    ("20261009", "标准功率", "600m", "正入射", "不锈钢", "1mm", "3.40s"),
+    ("20261009", "标准功率", "600m", "正入射", "不锈钢", "1mm", "4.10s"),
+    ("20261009", "标准功率", "700m", "斜入射", "不锈钢", "2mm", "5.60s"),
+    ("20261009", "低功率", "700m", "正入射", "", "", "未击穿"),
+    ("20261009", "标准功率", "800m", "正入射", "不锈钢", "2mm", "6.20s"),
+    ("20261010", "标准功率", "600m", "斜入射", "不锈钢", "1mm", "3.90s"),
+    ("20261010", "标准功率", "700m", "正入射", "", "", "5.10s"),
+    ("20261010", "低功率", "800m", "正入射", "不锈钢", "2mm", ""),
+    ("20261010", "标准功率", "未记录", "正入射", "不锈钢", "1mm", "7.00s"),
+    ("20261011", "标准功率", "600m", "正入射", "", "", "4.50s"),
+    ("20261011", "标准功率", "700m", "斜入射", "不锈钢", "", "5.20s"),
+    ("20261011", "低功率", "800m", "正入射", "不锈钢", "2mm", "8.10s"),
+]
+
+
+def make_parameter_experiments() -> list[base.Experiment]:
+    """12 次合成试验，覆盖多日期、多距离、缺参数与缺失击穿。"""
+    counters: dict[str, int] = {}
+    experiments: list[base.Experiment] = []
+    for date, power, distance, direction, material, thickness, breakdown in PARAM_SPECS:
+        counters[date] = counters.get(date, 0) + 1
+        seq = counters[date]
+        experiments.append(
+            make_exp(
+                date=date,
+                seq=seq,
+                name=f"试验_500W_{seq}" if power == "低功率" else f"试验_5000W_{seq}",
+                power=power,
+                distance=distance,
+                incident_direction=direction,
+                material=material,
+                thickness=thickness,
+                breakdown=breakdown,
+                fan_count="0" if seq % 2 else "2 台风机",
+            )
+        )
+    return experiments
+
+
+def make_brightness_rows(experiments: list[base.Experiment]) -> list[dict[str, object]]:
+    """合成亮度判读结果：正常（有递增时长）、未见明显上升（rise 为空）、无帧序列。"""
+    rows: list[dict[str, object]] = []
+    for index, exp in enumerate(experiments):
+        if index == len(experiments) - 1:
+            continue  # 该试验没有帧序列，亮度表中完全没有对应行
+        seconds = html.parse_seconds(exp.breakdown or "")
+        if seconds is None:
+            rows.append(
+                {
+                    "exp_id": exp.exp_id,
+                    "frames": 900,
+                    "sampled": 120,
+                    "base": 104.0,
+                    "peak": 182.0,
+                    "t_onset": None,
+                    "t_peak": None,
+                    "t_cutoff": None,
+                    "rise": None,
+                    "stable": False,
+                    "quality": "未见明显上升",
+                    "shape": "无法判定",
+                    "shape_note": "靶面饱和，亮度曲线被削平",
+                }
+            )
+            continue
+        rows.append(
+            {
+                "exp_id": exp.exp_id,
+                "frames": 1400,
+                "sampled": 160,
+                "base": 107.5,
+                "peak": 253.9,
+                "t_onset": round(seconds - 3.0, 2),
+                "t_peak": round(seconds + 0.5, 2),
+                "t_cutoff": round(seconds - 0.4, 2),
+                "rise": round(seconds - 1.2, 2),
+                "stable": True,
+                "quality": "正常",
+                "shape": "高斯倾向" if index % 2 else "平顶倾向",
+                "shape_note": "",
+            }
+        )
+    return rows
+
+
+def render_parameter_report(brightness_rows: list[dict[str, object]]) -> tuple[str, list[base.Experiment]]:
+    experiments = make_parameter_experiments()
+    payload = html.parameter_report(
+        experiments,
+        brightness_rows,
+        days=sorted({exp.date for exp in experiments}),
+        generated=datetime(2026, 11, 26, 12, 0),
+    )
+    return payload, experiments
+
+
+def test_parameter_report_renders_controls_and_static_charts() -> None:
+    experiments = make_parameter_experiments()
+    payload, _ = render_parameter_report(make_brightness_rows(experiments))
+    for control in ('id="px-x"', 'id="px-day"', 'id="px-distance"', 'id="px-numeric-only"'):
+        assert control in payload
+    assert 'id="px-svg"' in payload
+    assert 'viewBox="0 0 760 320"' in payload
+    assert 'id="px-data"' in payload
+    assert 'id="px-summary"' in payload
+    for caption in ("作用距离", "功率档位", "光强分布", "亮度递增时长"):
+        assert caption in payload
+    assert "p = <" not in payload
+    assert "500W" not in payload
+    assert "5000W" not in payload
+    assert "<noscript>" in payload
+
+
+def test_parameter_report_embeds_parsable_explorer_data() -> None:
+    experiments = make_parameter_experiments()
+    payload, _ = render_parameter_report(make_brightness_rows(experiments))
+    match = re.search(
+        r'<script id="px-data" type="application/json">(.*?)</script>',
+        payload,
+        flags=re.S,
+    )
+    assert match is not None
+    block = match.group(1)
+    assert "<" not in block
+    records = json.loads(block)
+    assert len(records) == len(experiments)
+    assert {item["id"] for item in records} == {exp.exp_id for exp in experiments}
+    expected = {"id", "date", "distance", "power", "direction", "material", "thickness", "polish", "shape", "fan"}
+    expected |= {"y", "rise"}
+    for item in records:
+        assert set(item) == expected
+    # 缺帧序列的试验击穿时间有数值，但亮度递增时长必须为空。
+    last = records[-1]
+    assert last["rise"] is None
+    assert isinstance(last["y"], float)
+    # 未击穿/未记录的试验击穿时间为空。
+    assert any(item["y"] is None for item in records)
+
+
+def test_parameter_report_works_without_brightness_rows() -> None:
+    payload, experiments = render_parameter_report([])
+    assert 'id="px-svg"' in payload
+    assert 'id="px-data"' in payload
+    assert "无帧序列" in payload
+    assert "p = <" not in payload
+    assert "5000W" not in payload
+    records = json.loads(
+        re.search(r'<script id="px-data" type="application/json">(.*?)</script>', payload, flags=re.S).group(1)
+    )
+    assert len(records) == len(experiments)
+    assert all(item["rise"] is None for item in records)
+
+
+def test_category_scatter_handles_single_point() -> None:
+    svg = html.category_scatter(
+        {"标准功率": [("20261009-01", 3.4)]},
+        title="单点测试",
+        x_label="功率档位",
+        y_label="击穿时间 (s)",
+    )
+    assert svg.startswith("<svg")
+    assert svg.endswith("</svg>")
+    assert "<title>" in svg
+    assert "标准功率" in svg
+
+
+def test_parameter_record_parses_distance_and_thickness() -> None:
+    exp = make_exp(distance="1km", thickness="2mm", incident_direction="", material="不锈钢")
+    record = html.parameter_record(exp)
+    assert record["distance_m"] == 1000.0
+    assert record["thickness_mm"] == 2.0
+    assert record["direction"] == "未记录"
+    assert record["shape"] == "未记录"
+    assert record["quality"] == "无帧序列"
+    assert record["breakdown"] is None
+    assert html.category_scatter({}, title="空", x_label="x", y_label="y") == ""

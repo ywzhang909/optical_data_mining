@@ -119,7 +119,7 @@ uv run ruff format src/ ui/analysis/ --check
 
 | 模块 | 说明 |
 |---|---|
-| `src/data_mining/xiaoxitong/`（`config.py` / `report.py` / `atm.py` / `html.py` / `run_all.py` / `correlation.py` / `theory.py` / `refs.py`） | 小系统外场试验数据解析与脱敏、大气协同统计、自包含 HTML 报告、相关性/理论计算与参考文献表；一键生成使用 `uv run python -m data_mining.xiaoxitong.run_all`，详见 [docs/小系统试验数据报告.md](docs/小系统试验数据报告.md) |
+| `src/data_mining/xiaoxitong/`（`config.py` / `report.py` / `atm.py` / `brightness.py` / `html.py` / `run_all.py` / `correlation.py` / `theory.py` / `refs.py`） | 小系统外场试验数据解析与脱敏、大气协同统计、靶亮度时序提取、自包含 HTML 报告（总览 / 时间与大气协同 / 参数与击穿关联）、相关性/理论计算与参考文献表；一键生成使用 `uv run python -m data_mining.xiaoxitong.run_all`，详见 [docs/小系统试验数据报告.md](docs/小系统试验数据报告.md) |
 | `scripts/thermo_*` | 温度脉动仪数据报告与自动化，详见 [docs/温度脉动仪数据报告.md](docs/温度脉动仪数据报告.md) |
 
 ## 代码审计与重构

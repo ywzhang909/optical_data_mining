@@ -52,6 +52,7 @@ CI (`.github/workflows/ci.yml`) only does `pip install -e .` then import-verific
 | Image I/O + radial profiles | `ui/analysis/image/common.py` |
 | 温度脉动仪数据报告 | `ui/analysis/thermo/`（`python -m ui.analysis.thermo`，用法见 `docs/温度脉动仪数据报告.md`） |
 | 温度脉动仪自动化 | `scripts/thermo_auto.ps1`（自动发现日期 + 重试 + 日志，产物含 `slices/` 时间片数据） |
+| 小系统试验 HTML 报告 | `.agents/skills/xiaoxitong-html-report/SKILL.md`（生成/修改报告前先加载；产物与口径见 `docs/小系统试验数据报告.md`） |
 | FastAPI backend | `ui/server/main.py` (+ `state.py` in-memory pipeline state) |
 | Tests | `tests/` (markers: `slow`, `kafka`, `rabbitmq`, `aotools`) |
 

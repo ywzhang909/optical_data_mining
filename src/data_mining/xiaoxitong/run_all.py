@@ -1,13 +1,14 @@
 #!/usr/bin/env python
 """小系统报告一键生成脚本（兼容数据错误）。
 
-运行一次即可生成三份自包含 HTML 报告、窗口统计 CSV、靶亮度时序统计 CSV 和运行日志。对数据错误的处理原则：
+运行一次即可生成四份自包含 HTML 报告、窗口统计 CSV、靶亮度时序统计 CSV、靶板功率统计 CSV 和运行日志。对数据错误的处理原则：
 
 * 单个试验目录解析失败：跳过并记录，继续其余试验；
 * 采集文件名时间戳无效：忽略该时间戳，其余字段照常解析；
 * 单日/单通道大气数据损坏或缓存损坏：跳过或回退原始文件，继续其余通道；
 * 大气整体不可用：仍生成总览报告，并在日志中说明协同报告缺席的原因；
 * 某次试验无帧序列或帧损坏：跳过该次亮度测量，其余试验照常统计；
+* 某次试验无 `.dat` 或格式不符：跳过该次靶板功率测量，其余试验照常统计；
 * 默认以「尽力产出」为原则返回 0；``--strict`` 下有任一异常返回 1。
 
 Usage:
@@ -19,12 +20,12 @@ from __future__ import annotations
 
 import argparse
 import csv
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from loguru import logger
 
-from . import atm, brightness, html
+from . import atm, brightness, html, target_power
 from . import report as base
 
 
@@ -75,6 +76,63 @@ def write_summary(
     return path
 
 
+def environment_values(
+    experiment: object,
+    channels: dict[str, object],
+    pad_minutes: int = 10,
+) -> dict[str, float | None]:
+    """取单次试验的环境窗口中位（采集时段前后各扩 ``pad_minutes`` 分钟）。"""
+    values: dict[str, float | None] = {}
+    start = getattr(experiment, "capture_start", None)
+    end = getattr(experiment, "capture_end", None)
+    for key, frame in channels.items():
+        if start is None or frame is None or getattr(frame, "empty", True):
+            values[key] = None
+            continue
+        stop = end or start
+        try:
+            stats = atm.window_stats(
+                frame["中位"],
+                start - timedelta(minutes=pad_minutes),
+                stop + timedelta(minutes=pad_minutes),
+            )
+        except Exception:
+            values[key] = None
+            continue
+        values[key] = stats.get("median")
+    return values
+
+
+def power_rows(
+    experiments: list[base.Experiment],
+    results: list[target_power.TargetPowerResult],
+    channels: dict[str, object],
+) -> list[dict[str, object]]:
+    """把靶板功率指标、试验参数与环境窗口合并成报告行。"""
+    index = {result.exp_id: result for result in results}
+    rows: list[dict[str, object]] = []
+    for experiment in experiments:
+        result = index.get(experiment.exp_id)
+        if result is None:
+            continue
+        env = environment_values(experiment, channels)
+        row: dict[str, object] = {
+            "id": experiment.exp_id,
+            "date": experiment.date,
+            "distance": html.distance_m(experiment),
+            "power": experiment.power or "未记录",
+            "direction": experiment.incident_direction or "未记录",
+            "fan": html.fan_group(experiment),
+            "standby": experiment.standby or "未记录",
+            "tracking": experiment.tracking or "未记录",
+        }
+        row.update(target_power.to_report_row(result))
+        for key in ("wind", "temperature", "humidity", "visibility", "cn2"):
+            row[key] = env.get(key)
+        rows.append(row)
+    return rows
+
+
 def run(args: argparse.Namespace) -> int:
     generated = datetime.now()
     issues: list[tuple[str, str]] = []
@@ -111,9 +169,9 @@ def run(args: argparse.Namespace) -> int:
         except Exception as exc:
             record(issues, "总览报告", f"生成失败（{type(exc).__name__}: {exc}）")
 
+    days = sorted({exp.date for exp in experiments}) if experiments else []
+    channels: dict[str, object] = {}
     if not args.skip_atmosphere and experiments:
-        days = sorted({exp.date for exp in experiments})
-        channels: dict[str, object] = {}
         for channel in atm.CHANNELS:
             try:
                 merged = atm.load_channels(
@@ -146,7 +204,6 @@ def run(args: argparse.Namespace) -> int:
             record(issues, "大气数据", "全部通道无有效数据，已跳过协同报告")
 
     if experiments:
-        days = sorted({exp.date for exp in experiments})
         results: list[brightness.BrightnessResult] = []
         rows: list[dict[str, object]] = []
         try:
@@ -171,6 +228,34 @@ def run(args: argparse.Namespace) -> int:
             logger.info("已写出 {}", parameter)
         except Exception as exc:
             record(issues, "参数关联报告", f"生成失败（{type(exc).__name__}: {exc}）")
+
+    if experiments:
+        measured: list[target_power.TargetPowerResult] = []
+        try:
+            measured = target_power.build(
+                experiments,
+                out_dir / ".cache" / "target_power",
+                refresh=args.refresh_power,
+            )
+            csv_path = target_power.write_csv(measured, out_dir / "靶板功率统计.csv")
+            written.append(csv_path)
+            logger.info("已写出 {}（{} 次测量）", csv_path, len(measured))
+        except Exception as exc:
+            record(issues, "靶板功率", f"统计失败（{type(exc).__name__}: {exc}）")
+        if len(measured) < len(experiments):
+            logger.warning("靶板功率覆盖 {}/{} 次试验（其余无 .dat 记录）", len(measured), len(experiments))
+        try:
+            payload = html.target_power_report(
+                power_rows(experiments, measured, channels),
+                days=days,
+                generated=generated,
+            )
+            target = out_dir / "04_靶板功率与大气关联.html"
+            target.write_text(payload, encoding="utf-8")
+            written.append(target)
+            logger.info("已写出 {}", target)
+        except Exception as exc:
+            record(issues, "靶板功率报告", f"生成失败（{type(exc).__name__}: {exc}）")
 
     write_issues(out_dir, issues)
     write_summary(
@@ -203,6 +288,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--skip-atmosphere", action="store_true", help="跳过大气协同报告（仍生成总览与参数关联报告）")
     parser.add_argument("--refresh-atm", action="store_true", help="忽略大气缓存重新解析")
     parser.add_argument("--refresh-brightness", action="store_true", help="忽略亮度缓存重新测量帧序列")
+    parser.add_argument("--refresh-power", action="store_true", help="忽略靶板功率缓存重新解析 .dat")
     parser.add_argument("--strict", action="store_true", help="有任一数据异常即返回非零状态")
     return run(parser.parse_args(argv))
 

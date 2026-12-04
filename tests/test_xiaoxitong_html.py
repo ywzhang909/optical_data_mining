@@ -458,3 +458,137 @@ def test_parameter_record_parses_distance_and_thickness() -> None:
     assert record["quality"] == "无帧序列"
     assert record["breakdown"] is None
     assert html.category_scatter({}, title="空", x_label="x", y_label="y") == ""
+
+
+# --------------------------------------------------------------------------- #
+# 报告四：靶板功率
+# --------------------------------------------------------------------------- #
+TARGET_DAYS = ("20261009", "20261010", "20261012")
+TARGET_DISTANCES = {"20261009": 200.0, "20261010": 600.0, "20261012": 1000.0}
+
+
+def make_target_rows() -> list[dict[str, object]]:
+    """26 行合成靶板记录：三天、三档距离、风机/精跟踪齐全，含缺失项。"""
+    rows: list[dict[str, object]] = []
+    for index in range(26):
+        day = TARGET_DAYS[index % 3]
+        base = 0.60 + 0.02 * index
+        rows.append(
+            {
+                "id": f"{day}-{index // 3 + 1:02d}",
+                "date": day,
+                "distance": TARGET_DISTANCES[day] if index != 25 else None,
+                "power": "标准功率" if index % 4 else "低功率",
+                "direction": "正入射" if index % 5 else "斜入射",
+                "fan": ("有" if index % 2 else "无") if index % 6 != 5 else "",
+                "standby": "冷待机" if index % 3 else "热待机",
+                "tracking": ("有精跟踪" if index % 2 else "无精跟踪") if index % 5 != 4 else "",
+                "plateau": None if index % 11 == 0 else base,
+                "peak_density": None if index % 11 == 0 else 1.2 * base,
+                "cv": None if index % 13 == 0 else 0.05 + 0.004 * (index % 7),
+                "radius": 40.0 + index,
+                "jitter": 1.5 + 0.1 * (index % 5),
+                "rise": 10 + index,
+                "fall": 22 + index,
+                "decay": 0.85 - 0.01 * (index % 5),
+                "frames": 2048,
+                "quality": "正常" if index % 9 else "平台期偏短",
+                "wind": None if index % 7 == 0 else 0.5 + 0.1 * index,
+                "temperature": None if index % 9 == 0 else 22.0 + 0.1 * index,
+                "humidity": None if index % 10 == 0 else 55.0 + index,
+                "visibility": None if index % 8 == 0 else 15.0 - 0.1 * index,
+                "cn2": None if index % 12 == 0 else 1.0e-15 * (1 + 0.05 * index),
+            }
+        )
+    return rows
+
+
+def render_target_report(rows: list[dict[str, object]] | None = None) -> tuple[str, list[dict[str, object]]]:
+    payload_rows = make_target_rows() if rows is None else rows
+    payload = html.target_power_report(
+        payload_rows,
+        days=sorted({str(row["date"]) for row in payload_rows}),
+        generated=datetime(2026, 12, 4, 10, 0),
+    )
+    return payload, payload_rows
+
+
+def test_target_power_report_renders_controls_and_chapters() -> None:
+    payload, _rows = render_target_report()
+    for control in ('id="tp-x"', 'id="tp-y"', 'id="tp-day"', 'id="tp-distance"', 'id="tp-fan"'):
+        assert control in payload
+    for anchor in ('id="tp-data"', 'id="tp-svg"', 'id="tp-summary"', 'id="tp1"', 'id="tp5"'):
+        assert anchor in payload
+    for chapter in ("数据覆盖与口径", "靶板功率概况", "与大气环境的关系", "交互探索器", "小结与局限"):
+        assert chapter in payload
+    assert "<svg" in payload
+    assert "<noscript>" in payload
+    assert "Spearman" in payload
+
+
+def test_target_power_report_embeds_parsable_explorer_data() -> None:
+    payload, rows = render_target_report()
+    match = re.search(r'<script id="tp-data" type="application/json">(.*?)</script>', payload, flags=re.S)
+    assert match is not None
+    block = match.group(1)
+    assert "<" not in block
+    records = json.loads(block)
+    assert len(records) == len(rows)
+    assert {item["id"] for item in records} == {str(row["id"]) for row in rows}
+    expected = {
+        "id",
+        "date",
+        "distance",
+        "power",
+        "direction",
+        "fan",
+        "tracking",
+        "wind",
+        "temperature",
+        "humidity",
+        "visibility",
+        "cn2",
+        "plateau",
+        "peak_density",
+        "cv",
+        "radius",
+        "jitter",
+        "decay",
+    }
+    for item in records:
+        assert set(item) == expected
+    # 合成数据里既有缺失的平台功率，也有缺失的大气通道。
+    assert any(item["plateau"] is None for item in records)
+    assert any(item["wind"] is None for item in records)
+
+
+def test_target_power_report_keeps_relative_units_and_no_paths() -> None:
+    payload, _rows = render_target_report()
+    for token in ("500W", "5000W", "W/cm2", "p = <", "D:\\", "绝对功率 "):
+        assert token not in payload
+    assert "相对单位" in payload
+    assert "未标定" in payload
+    # 距离与日期的混叠必须写明，且不得硬编码记录总数 28。
+    assert "距离与日期完全混叠" in payload
+    assert "28 次" not in payload
+
+
+def test_target_power_report_handles_empty_rows() -> None:
+    payload = html.target_power_report([], days=[], generated=datetime(2026, 12, 4, 10, 0))
+    for chapter in ("数据覆盖与口径", "靶板功率概况", "与大气环境的关系", "交互探索器", "小结与局限"):
+        assert chapter in payload
+    for anchor in ('id="tp-x"', 'id="tp-y"', 'id="tp-svg"', 'id="tp-summary"'):
+        assert anchor in payload
+    match = re.search(r'<script id="tp-data" type="application/json">(.*?)</script>', payload, flags=re.S)
+    assert match is not None
+    assert json.loads(match.group(1)) == []
+    assert "500W" not in payload and "p = <" not in payload
+
+
+def test_target_power_report_has_scatter_and_spearman_table() -> None:
+    payload, _rows = render_target_report()
+    assert "<figure>" in payload
+    assert "<table" in payload
+    assert "Spearman ρ" in payload
+    assert "样本不足" in payload
+    assert "<svg" in payload

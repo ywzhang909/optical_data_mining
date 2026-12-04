@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from pathlib import Path
 
 import pandas as pd
 import pytest
 
-from data_mining.xiaoxitong import atm, run_all
+from data_mining.xiaoxitong import atm, run_all, target_power
 from data_mining.xiaoxitong import report as base
 
 
@@ -126,6 +127,61 @@ def test_one_click_keeps_partial_results_and_logs(tmp_path: Path, monkeypatch) -
     summary = (out / "运行说明.txt").read_text(encoding="utf-8")
     assert "解析试验数：1" in summary
     assert "数据异常数：1" in summary
+
+
+def make_power_result(exp_id: str = "20261009-13") -> target_power.TargetPowerResult:
+    return target_power.TargetPowerResult(
+        exp_id=exp_id,
+        frames=1200,
+        onset=400,
+        cutoff=1500,
+        plateau=7000.0,
+        peak_density=200.0,
+        cv=0.04,
+        radius_px=180.0,
+        centroid_px=900.0,
+        jitter_px=2.5,
+        rise=12.0,
+        fall=10.0,
+        decay=0.98,
+        stable=True,
+        quality="正常",
+        curve=((0.0, 100.0), (1.0, 200.0)),
+    )
+
+
+def test_power_rows_merge_metadata_and_environment(tmp_path: Path) -> None:
+    exp = base.Experiment(date="20261009", seq=13, name="13.靶板仪", path=tmp_path)
+    exp.power = "标准功率"
+    exp.distance = "200m"
+    exp.incident_direction = "正入射"
+    exp.fan_count = "0"
+    exp.tracking = "有精跟踪"
+    exp.capture_start = datetime(2026, 10, 9, 21, 55, 30)
+    exp.capture_end = exp.capture_start
+
+    index = pd.to_datetime(["2026-10-09 21:50", "2026-10-09 22:00"])
+    frame = pd.DataFrame({"中位": [2.0, 4.0]}, index=index)
+    values = run_all.environment_values(exp, {"wind": frame, "cn2": frame})
+    assert values["wind"] == pytest.approx(3.0)
+
+    rows = run_all.power_rows([exp], [make_power_result(exp.exp_id)], {"wind": frame})
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["id"] == exp.exp_id
+    assert row["distance"] == pytest.approx(200.0)
+    assert row["fan"] == "无风机"
+    assert row["tracking"] == "有精跟踪"
+    assert row["plateau"] == pytest.approx(7000.0)
+    assert row["wind"] is not None
+    assert row["cn2"] is None
+    assert row["temperature"] is None
+
+
+def test_power_rows_skip_experiments_without_measurement(tmp_path: Path) -> None:
+    exp = base.Experiment(date="20261009", seq=13, name="13.靶板仪", path=tmp_path)
+    rows = run_all.power_rows([exp], [], {})
+    assert rows == []
 
 
 def test_one_click_reports_no_experiments(tmp_path: Path) -> None:

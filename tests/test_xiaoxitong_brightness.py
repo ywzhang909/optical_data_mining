@@ -187,4 +187,3 @@ def test_to_report_row_uses_english_keys(tmp_path: Path) -> None:
     assert row["exp_id"] == measured.exp_id
     assert row["rise"] == measured.rise
     assert row["shape"] == measured.shape
-

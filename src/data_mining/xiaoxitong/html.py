@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 """小系统试验数据的中文 HTML 报告。
 
-三份报告：
+四份报告：
 
 * ``01_试验数据总览.html``：数据规模、数据形态、试验设计矩阵、参数完备度、
   击穿行为与重复性、试验参数趋势与相关性、数据质量、全量试验清单。
@@ -9,6 +9,8 @@
   击穿行为与大气要素的关联、相对试验开始时刻的滞后剖面。
 * ``03_参数与击穿关联.html``：各参数与击穿时间的静态散点、离线交互探索器、
   击穿时间与靶亮度递增时长的对照。
+* ``04_靶板功率与大气环境.html``：靶板功率相对指标的分布、与大气要素的秩相关、
+  分组对比与离线交互探索器。
 
 正文不出现原始文件名与绝对功率数值：功率一律用档位代号（标准功率 / 低功率），
 数据来源以"小系统外场试验数据"指代。所有图表为内联 SVG，报告单文件可离线打开。
@@ -2317,8 +2319,12 @@ def category_scatter(
     width: int = 760,
     height: int = 260,
     jitter: float = 0.14,
+    unit: str = "s",
 ) -> str:
-    """分类轴散点：每个类别一个整数横坐标，点按标签哈希做确定性抖动。"""
+    """分类轴散点：每个类别一个整数横坐标，点按标签哈希做确定性抖动。
+
+    ``unit`` 只影响悬停提示里的数值后缀，默认沿用击穿时间的“s”。
+    """
     groups = [(name, points) for name, points in points_by_category.items() if points]
     if not groups:
         return ""
@@ -2354,7 +2360,7 @@ def category_scatter(
             parts.append(
                 f'<circle cx="{x:.1f}" cy="{py(value):.1f}" r="4.6" fill="{color}" fill-opacity="0.85" '
                 f'stroke="#ffffff" stroke-width="1">'
-                f"<title>{esc(f'{name}｜{label}｜{value:.2f}s')}</title></circle>"
+                f"<title>{esc(f'{name}｜{label}｜{value:.2f}{unit}')}</title></circle>"
             )
     parts.append(
         f'<text x="{left + plot_w / 2:.1f}" y="{height - 6}" text-anchor="middle" font-size="11.5" '
@@ -3090,6 +3096,958 @@ def parameter_report(
         esc(subtitle),
         "".join(body),
         footer="口径：功率一律以档位代号呈现；击穿时间仅在数值子集上统计；参数缺失按“未记录”处理，不猜补。",
+    )
+
+
+# --------------------------------------------------------------------------- #
+# 报告四：靶板功率
+# --------------------------------------------------------------------------- #
+TARGET_METRICS: tuple[tuple[str, str, str], ...] = (
+    ("plateau", "平台相对功率", ""),
+    ("peak_density", "平台期峰值相对密度", ""),
+    ("cv", "平台功率变异系数", ""),
+    ("radius", "光束二阶矩半径", "px"),
+    ("jitter", "主瓣质心抖动", "px"),
+    ("decay", "平台后/前 20% 功率比", ""),
+)
+
+TARGET_CHANNELS: tuple[tuple[str, str, str, int], ...] = (
+    ("wind", "风速", "m/s", 2),
+    ("temperature", "气温", "°C", 1),
+    ("humidity", "相对湿度", "%", 1),
+    ("visibility", "能见度", "km", 1),
+    ("cn2", "Cn²", "m^-2/3", 2),
+)
+
+
+def _metric_values(rows: list[dict[str, object]], key: str) -> list[float]:
+    """取某一功率指标的有效数值，缺项与非法值直接跳过。"""
+    values: list[float] = []
+    for row in rows:
+        value = _to_float(row.get(key))
+        if value is not None:
+            values.append(value)
+    return values
+
+
+def _metric_label(key: str) -> str:
+    for item_key, label, _unit in TARGET_METRICS:
+        if item_key == key:
+            return label
+    return key
+
+
+def _metric_unit(key: str) -> str:
+    for item_key, _label, unit in TARGET_METRICS:
+        if item_key == key:
+            return unit
+    return ""
+
+
+def _channel_label(key: str) -> str:
+    for item_key, label, _unit, _digits in TARGET_CHANNELS:
+        if item_key == key:
+            return label
+    return key
+
+
+def _channel_unit(key: str) -> str:
+    for item_key, _label, unit, _digits in TARGET_CHANNELS:
+        if item_key == key:
+            return unit
+    return ""
+
+
+def _axis_text(label: str, unit: str) -> str:
+    return f"{label}（{unit}）" if unit else label
+
+
+def _field_filled(rows: list[dict[str, object]], key: str) -> int:
+    """有效记录数：数值字段要求有限值，文本字段要求非空且不是“未记录”。"""
+    filled = 0
+    for row in rows:
+        value = row.get(key)
+        if isinstance(value, str):
+            text = value.strip()
+            if text and text != UNKNOWN:
+                filled += 1
+        elif _to_float(value) is not None:
+            filled += 1
+    return filled
+
+
+def _row_day(row: dict[str, object]) -> str:
+    """试验日：优先取编号前缀的 8 位日期，取不到时回退到 date 字段。"""
+    ident = str(row.get("id") or "")
+    prefix = ident[:8]
+    if len(prefix) == 8 and prefix.isdigit():
+        return prefix
+    date = str(row.get("date") or "").strip()
+    return date if date else UNKNOWN
+
+
+def _fan_label(value: object) -> str:
+    text = str(value or "").strip()
+    if not text or text == UNKNOWN:
+        return UNKNOWN
+    match = re.search(r"\d+", text)
+    if (match and int(match.group(0)) == 0) or "无" in text:
+        return "无风机"
+    if "有" in text or match:
+        return "有风机"
+    return text
+
+
+def _tracking_label(value: object) -> str:
+    text = str(value or "").strip()
+    if not text or text == UNKNOWN:
+        return UNKNOWN
+    if "无" in text:
+        return "无精跟踪"
+    if "有" in text:
+        return "有精跟踪"
+    return text
+
+
+def _distance_label(value: object) -> str:
+    number = _to_float(value)
+    return f"{num(number, 0)} m" if number is not None else UNKNOWN
+
+
+def _distance_sort_key(name: str) -> tuple[float, str]:
+    match = re.search(r"\d+", name)
+    return (float(match.group(0)) if match else float("inf"), name)
+
+
+def _number_text(value: float) -> str:
+    return str(int(value)) if float(value).is_integer() else f"{value:g}"
+
+
+def _median_cell(rows: list[dict[str, object]], key: str) -> str:
+    values = _metric_values(rows, key)
+    return f"{num(median_or_none(values), 3)}（{len(values)}）" if values else "—"
+
+
+TP_EXPLORER_JS = """
+(function () {
+  "use strict";
+  var dataNode = document.getElementById("tp-data");
+  var svg = document.getElementById("tp-svg");
+  var summary = document.getElementById("tp-summary");
+  if (!dataNode || !svg) { return; }
+  var records = [];
+  try { records = JSON.parse(dataNode.textContent || "[]"); }
+  catch (err) { records = []; }
+  if (!records) { records = []; }
+  var xSel = document.getElementById("tp-x");
+  var ySel = document.getElementById("tp-y");
+  var daySel = document.getElementById("tp-day");
+  var distSel = document.getElementById("tp-distance");
+  var fanSel = document.getElementById("tp-fan");
+  var XSPECS = {
+    wind: { label: "风速", unit: "m/s", kind: "number" },
+    temperature: { label: "气温", unit: "°C", kind: "number" },
+    humidity: { label: "相对湿度", unit: "%", kind: "number" },
+    visibility: { label: "能见度", unit: "km", kind: "number" },
+    cn2: { label: "Cn²", unit: "m^-2/3", kind: "number" },
+    distance: { label: "作用距离", unit: "m", kind: "number" },
+    fan: { label: "风机配置", unit: "", kind: "category" },
+    tracking: { label: "精跟踪", unit: "", kind: "category" },
+    direction: { label: "入射方向", unit: "", kind: "category" },
+    power: { label: "功率档位", unit: "", kind: "category" },
+    date: { label: "试验日", unit: "", kind: "category" }
+  };
+  var YSPECS = {
+    plateau: { label: "平台相对功率", unit: "" },
+    peak_density: { label: "平台期峰值相对密度", unit: "" },
+    cv: { label: "平台功率变异系数", unit: "" },
+    radius: { label: "光束二阶矩半径", unit: "px" },
+    jitter: { label: "主瓣质心抖动", unit: "px" },
+    decay: { label: "平台后/前 20% 功率比", unit: "" }
+  };
+  var W = 760, H = 320, LEFT = 68, RIGHT = 18, TOP = 20, BOTTOM = 58;
+  var PLOT_W = W - LEFT - RIGHT, PLOT_H = H - TOP - BOTTOM, JITTER = 0.14;
+
+  function esc(text) {
+    return String(text).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  }
+  function fixed(value, digits) {
+    var text = Number(value).toFixed(digits);
+    if (text.charAt(0) === "-" && parseFloat(text) === 0) { text = text.slice(1); }
+    return text;
+  }
+  function unitHash(text) {
+    var value = String(text), hash = 2166136261, index;
+    for (index = 0; index < value.length; index += 1) {
+      hash ^= value.charCodeAt(index);
+      hash = (hash * 16777619) >>> 0;
+    }
+    return ((hash % 2000) / 1000) - 1;
+  }
+  function ranks(values) {
+    var order = [], result = new Array(values.length), i, j, k, avg;
+    for (i = 0; i < values.length; i += 1) { order.push(i); }
+    order.sort(function (a, b) { return values[a] - values[b]; });
+    i = 0;
+    while (i < order.length) {
+      j = i;
+      while (j + 1 < order.length && values[order[j + 1]] === values[order[i]]) { j += 1; }
+      avg = (i + j) / 2 + 1;
+      for (k = i; k <= j; k += 1) { result[order[k]] = avg; }
+      i = j + 1;
+    }
+    return result;
+  }
+  function pearson(xs, ys) {
+    var n = xs.length, i, sx = 0, sy = 0, mx, my, cov = 0, vx = 0, vy = 0;
+    if (n < 2) { return null; }
+    for (i = 0; i < n; i += 1) { sx += xs[i]; sy += ys[i]; }
+    mx = sx / n;
+    my = sy / n;
+    for (i = 0; i < n; i += 1) {
+      cov += (xs[i] - mx) * (ys[i] - my);
+      vx += (xs[i] - mx) * (xs[i] - mx);
+      vy += (ys[i] - my) * (ys[i] - my);
+    }
+    if (vx <= 0 || vy <= 0) { return null; }
+    return cov / Math.sqrt(vx * vy);
+  }
+  function spearman(xs, ys) { return pearson(ranks(xs), ranks(ys)); }
+  function leastSquares(xs, ys) {
+    var n = xs.length, i, sx = 0, sy = 0, mx, my, num = 0, den = 0, slope;
+    if (n < 3) { return null; }
+    for (i = 0; i < n; i += 1) { sx += xs[i]; sy += ys[i]; }
+    mx = sx / n;
+    my = sy / n;
+    for (i = 0; i < n; i += 1) {
+      num += (xs[i] - mx) * (ys[i] - my);
+      den += (xs[i] - mx) * (xs[i] - mx);
+    }
+    if (den <= 0) { return null; }
+    slope = num / den;
+    return { slope: slope, intercept: my - slope * mx };
+  }
+  function bounds(values) {
+    var i, lo, hi, gap, pad;
+    if (!values.length) { return [0, 1]; }
+    lo = values[0];
+    hi = values[0];
+    for (i = 1; i < values.length; i += 1) {
+      if (values[i] < lo) { lo = values[i]; }
+      if (values[i] > hi) { hi = values[i]; }
+    }
+    if (lo === hi) { pad = Math.abs(lo) * 0.1 || 1; return [lo - pad, hi + pad]; }
+    gap = (hi - lo) * 0.08;
+    return [lo - gap, hi + gap];
+  }
+  function median(values) {
+    var sorted, mid;
+    if (!values.length) { return null; }
+    sorted = values.slice().sort(function (a, b) { return a - b; });
+    mid = Math.floor(sorted.length / 2);
+    if (sorted.length % 2) { return sorted[mid]; }
+    return (sorted[mid - 1] + sorted[mid]) / 2;
+  }
+  function axisText(spec) { return spec.unit ? spec.label + " (" + spec.unit + ")" : spec.label; }
+  function tooltip(rec, xText, yValue, yspec) {
+    var text = rec.id + "｜" + xText + "｜" + yspec.label + " " + fixed(yValue, 3);
+    if (yspec.unit) { text += " " + yspec.unit; }
+    return text;
+  }
+  function background() {
+    return '<rect x="' + LEFT + '" y="' + TOP + '" width="' + PLOT_W + '" height="' + PLOT_H +
+      '" fill="#fbfcfd" stroke="#e6ebf0"/>';
+  }
+  function paint(xspec, yspec, xTicks, yDomain, extra, circles) {
+    var parts = [background()], step, gy, label;
+    for (step = 0; step < 5; step += 1) {
+      gy = TOP + PLOT_H * step / 4;
+      label = yDomain[1] - (yDomain[1] - yDomain[0]) * step / 4;
+      parts.push('<line x1="' + LEFT + '" y1="' + gy.toFixed(1) + '" x2="' + (LEFT + PLOT_W) +
+        '" y2="' + gy.toFixed(1) + '" stroke="#e9eef3"/>');
+      parts.push('<text x="' + (LEFT - 8) + '" y="' + (gy + 4).toFixed(1) +
+        '" text-anchor="end" font-size="11" fill="#5d6b7a">' + esc(fixed(label, 2)) + "</text>");
+    }
+    for (step = 0; step < xTicks.length; step += 1) {
+      parts.push('<line x1="' + xTicks[step].at.toFixed(1) + '" y1="' + TOP + '" x2="' +
+        xTicks[step].at.toFixed(1) + '" y2="' + (TOP + PLOT_H) + '" stroke="#eef2f6"/>');
+      parts.push('<text x="' + xTicks[step].at.toFixed(1) + '" y="' + (TOP + PLOT_H + 18) +
+        '" text-anchor="middle" font-size="10.5" fill="#5d6b7a">' + esc(xTicks[step].text) + "</text>");
+    }
+    if (extra) { parts.push(extra); }
+    for (step = 0; step < circles.length; step += 1) { parts.push(circles[step]); }
+    parts.push('<text x="' + (LEFT + PLOT_W / 2).toFixed(1) + '" y="' + (H - 8) +
+      '" text-anchor="middle" font-size="11.5" fill="#5d6b7a">' + esc(axisText(xspec)) + "</text>");
+    parts.push('<text x="12" y="' + (TOP + 10) + '" font-size="11" fill="#5d6b7a" transform="rotate(-90 ' +
+      '12 ' + (TOP + 10) + ')" text-anchor="end">' + esc(axisText(yspec)) + "</text>");
+    svg.innerHTML = parts.join("");
+  }
+  function say(bits) {
+    if (summary) { summary.textContent = bits.join("；") + "。"; }
+  }
+  function emptyState(xspec, yspec, shown, skipped) {
+    svg.innerHTML = background() +
+      '<text x="' + (LEFT + PLOT_W / 2) + '" y="' + (TOP + PLOT_H / 2) +
+      '" text-anchor="middle" font-size="13" fill="#5d6b7a">当前筛选下没有同时具备「' +
+      esc(xspec.label) + '」与「' + esc(yspec.label) + '」的样本</text>' +
+      '<text x="' + (LEFT + PLOT_W / 2) + '" y="' + (TOP + PLOT_H / 2 + 22) +
+      '" text-anchor="middle" font-size="12" fill="#8a97a5">记录数 ' + shown +
+      (skipped ? "（跳过 " + skipped + " 个缺项）" : "") + "</text>";
+    say(["当前筛选下可用样本为 0" + (skipped ? "（跳过 " + skipped + " 个缺项）" : "")]);
+  }
+  function drawNumeric(rows, xspec, yspec) {
+    var xs = [], ys = [], i, xd, yd, sx, sy, ticks = [], circles = [], extra = "", fit, step, rho, bits, xText;
+    for (i = 0; i < rows.length; i += 1) { xs.push(rows[i].x); ys.push(rows[i].y); }
+    xd = bounds(xs);
+    yd = bounds(ys);
+    sx = function (value) { return LEFT + PLOT_W * (value - xd[0]) / (xd[1] - xd[0]); };
+    sy = function (value) { return TOP + PLOT_H * (1 - (value - yd[0]) / (yd[1] - yd[0])); };
+    for (step = 0; step < 5; step += 1) {
+      ticks.push({ at: LEFT + PLOT_W * step / 4, text: fixed(xd[0] + (xd[1] - xd[0]) * step / 4, 2) });
+    }
+    fit = leastSquares(xs, ys);
+    if (fit) {
+      extra = '<line x1="' + sx(xd[0]).toFixed(1) + '" y1="' + sy(fit.slope * xd[0] + fit.intercept).toFixed(1) +
+        '" x2="' + sx(xd[1]).toFixed(1) + '" y2="' + sy(fit.slope * xd[1] + fit.intercept).toFixed(1) +
+        '" stroke="#2f6f9f" stroke-dasharray="5 4" stroke-width="1.4" opacity="0.8"/>';
+    }
+    for (i = 0; i < rows.length; i += 1) {
+      xText = xspec.label + " " + fixed(rows[i].x, 2);
+      circles.push('<circle cx="' + sx(rows[i].x).toFixed(1) + '" cy="' + sy(rows[i].y).toFixed(1) +
+        '" r="4.6" fill="#2f6f9f" fill-opacity="0.85" stroke="#ffffff" stroke-width="1"><title>' +
+        esc(tooltip(rows[i].rec, xText, rows[i].y, yspec)) + "</title></circle>");
+    }
+    paint(xspec, yspec, ticks, yd, extra, circles);
+    rho = xs.length >= 6 ? spearman(xs, ys) : null;
+    bits = ["样本 " + rows.length + " 个"];
+    if (rho !== null && isFinite(rho)) { bits.push("Spearman ρ = " + fixed(rho, 3)); }
+    else if (rows.length >= 2) { bits.push("有效样本不足 6 对，不计算 ρ"); }
+    bits.push("ρ 为描述性统计，不提供 p 值");
+    return bits;
+  }
+  function drawCategory(rows, xspec, yspec) {
+    var names = [], counts = {}, values = {}, i, name, step, text, ys = [], yd, sy, sx;
+    var ticks = [], centres = {}, circles = [], groups = [], bits;
+    for (i = 0; i < rows.length; i += 1) {
+      name = String(rows[i].x);
+      if (!counts[name]) { counts[name] = 0; names.push(name); values[name] = []; }
+      counts[name] += 1;
+      values[name].push(rows[i].y);
+      ys.push(rows[i].y);
+    }
+    if (!names.length) { return ["当前筛选下没有可用样本"]; }
+    names.sort(function (a, b) {
+      var am = a === "未记录" ? 1 : 0, bm = b === "未记录" ? 1 : 0;
+      if (am !== bm) { return am - bm; }
+      if (counts[b] !== counts[a]) { return counts[b] - counts[a]; }
+      return a < b ? -1 : 1;
+    });
+    for (step = 0; step < names.length; step += 1) {
+      centres[names[step]] = step;
+      text = names[step];
+      if (text.length > 8) { text = text.slice(0, 7) + "…"; }
+      ticks.push({ at: LEFT + PLOT_W * (step + 0.5) / names.length, text: text });
+    }
+    yd = bounds(ys);
+    sy = function (value) { return TOP + PLOT_H * (1 - (value - yd[0]) / (yd[1] - yd[0])); };
+    sx = function (index, label) {
+      return LEFT + PLOT_W * (index + 0.5 + unitHash(label) * JITTER) / names.length;
+    };
+    for (i = 0; i < rows.length; i += 1) {
+      name = String(rows[i].x);
+      circles.push('<circle cx="' + sx(centres[name], rows[i].rec.id).toFixed(1) + '" cy="' +
+        sy(rows[i].y).toFixed(1) + '" r="4.6" fill="#2f6f9f" fill-opacity="0.85" stroke="#ffffff" ' +
+        'stroke-width="1"><title>' + esc(tooltip(rows[i].rec, name, rows[i].y, yspec)) + "</title></circle>");
+    }
+    paint(xspec, yspec, ticks, yd, "", circles);
+    for (step = 0; step < names.length; step += 1) {
+      groups.push(names[step] + " " + fixed(median(values[names[step]]), 3) +
+        "（n=" + values[names[step]].length + "）");
+    }
+    bits = ["样本 " + rows.length + " 个", "各组中位：" + groups.join("、"), "分类轴不计算相关系数"];
+    return bits;
+  }
+  function render() {
+    var xKey = (xSel && xSel.value) || "wind";
+    var xspec = XSPECS[xKey] || XSPECS.wind;
+    var yKey = (ySel && ySel.value) || "plateau";
+    var yspec = YSPECS[yKey] || YSPECS.plateau;
+    var day = daySel ? daySel.value : "";
+    var dist = distSel ? distSel.value : "";
+    var fan = fanSel ? fanSel.value : "";
+    var rows = [], i, rec, value, yValue, skippedX = 0, skippedY = 0, bits;
+    if (!records.length) { emptyState(xspec, yspec, 0, 0); return; }
+    for (i = 0; i < records.length; i += 1) {
+      rec = records[i];
+      if (!rec) { continue; }
+      if (day && rec.date !== day) { continue; }
+      if (dist && String(rec.distance) !== dist) { continue; }
+      if (fan && rec.fan !== fan) { continue; }
+      value = rec[xKey];
+      if (xspec.kind === "number") {
+        if (typeof value !== "number" || !isFinite(value)) { skippedX += 1; continue; }
+      } else if (value === null || value === undefined || value === "") { value = "未记录"; }
+      yValue = rec[yKey];
+      if (typeof yValue !== "number" || !isFinite(yValue)) { skippedY += 1; continue; }
+      rows.push({ rec: rec, x: value, y: yValue });
+    }
+    if (!rows.length) { emptyState(xspec, yspec, records.length, skippedX + skippedY); return; }
+    bits = xspec.kind === "number" ? drawNumeric(rows, xspec, yspec) : drawCategory(rows, xspec, yspec);
+    if (skippedY) { bits.push("另有 " + skippedY + " 个样本该功率指标缺失"); }
+    if (skippedX) { bits.push("另有 " + skippedX + " 个样本该横轴变量缺失"); }
+    say(bits);
+  }
+  function bind(node, handler) {
+    if (!node) { return; }
+    if (node.addEventListener) { node.addEventListener("change", handler, false); }
+    else { node.onchange = handler; }
+  }
+  bind(xSel, render);
+  bind(ySel, render);
+  bind(daySel, render);
+  bind(distSel, render);
+  bind(fanSel, render);
+  render();
+})();
+"""
+
+
+def target_power_report(
+    rows: list[dict[str, object]],
+    *,
+    days: list[str],
+    generated: datetime,
+) -> str:
+    """靶板功率报告：相对功率指标、与大气环境的关系、离线交互探索器。
+
+    靶板功率为同一采集链路内部的相对量，报告不出现绝对功率与功率密度，
+    也不暗示完成过标定；所有统计均为描述性，不推断因果。
+    """
+    total = len(rows)
+    plateau_values = _metric_values(rows, "plateau")
+    full_atmosphere = sum(
+        1 for row in rows if all(_to_float(row.get(key)) is not None for key, *_rest in TARGET_CHANNELS)
+    )
+    day_groups: dict[str, list[dict[str, object]]] = defaultdict(list)
+    for row in rows:
+        day_groups[_row_day(row)].append(row)
+    observed_days = sorted(name for name in day_groups if name != UNKNOWN)
+
+    body: list[str] = []
+    body.append(
+        cards(
+            [
+                ("试验记录", f"{total}", "次"),
+                ("试验日", f"{len(observed_days)}", "天"),
+                ("平台相对功率", f"{len(plateau_values)}", "次有效"),
+                ("五通道齐全", f"{full_atmosphere}", "次记录"),
+            ]
+        )
+    )
+    body.append(
+        '<div class="callout">本报告只讨论<strong>靶板功率的相对量</strong>：平台相对功率、'
+        "平台期峰值相对密度、功率波动 CV、光束二阶矩半径、主瓣质心抖动与平台衰减比。"
+        "这些量取自同一套采集链路（任意单位），没有经过功率计标定，因此不换算成瓦数或功率密度，"
+        "也不做跨日绝对值的直接比较。</div>"
+    )
+    body.append(
+        '<div class="toc"><strong>目录</strong><ol>'
+        '<li><a href="#tp1">数据覆盖与口径</a></li>'
+        '<li><a href="#tp2">靶板功率概况</a></li>'
+        '<li><a href="#tp3">与大气环境的关系</a></li>'
+        '<li><a href="#tp4">交互探索器</a></li>'
+        '<li><a href="#tp5">小结与局限</a></li>'
+        "</ol></div>"
+    )
+
+    # ---- 1. 覆盖与口径 ----
+    body.append('<h2 id="tp1">1. 数据覆盖与口径</h2>')
+    body.append(
+        f"<p>本报告共 {total} 次靶板记录，按试验编号与参数表、同期大气观测对齐。"
+        "记录绝大多数来自“靶板仪”组，另有少量属于“激光”组但同样录到了靶板仪数据，"
+        "按同一口径并入；总数以记录条数为准。功率指标由靶板仪记录逐帧解析得到，"
+        "大气值为试验时刻前后各 10 分钟窗口内的中位。</p>"
+    )
+    coverage_specs = (
+        ("平台相对功率", "plateau", "靶板仪解析（相对单位）"),
+        ("平台期峰值相对密度", "peak_density", "靶板仪解析（相对单位）"),
+        ("平台功率变异系数", "cv", "靶板仪解析"),
+        ("光束二阶矩半径", "radius", "靶板仪解析"),
+        ("主瓣质心抖动", "jitter", "靶板仪解析"),
+        ("起升沿（帧）", "rise", "靶板仪解析"),
+        ("下降沿（帧）", "fall", "靶板仪解析"),
+        ("平台衰减比", "decay", "靶板仪解析"),
+        ("风速", "wind", "大气窗口（10 分钟）"),
+        ("气温", "temperature", "大气窗口（10 分钟）"),
+        ("相对湿度", "humidity", "大气窗口（10 分钟）"),
+        ("能见度", "visibility", "大气窗口（10 分钟）"),
+        ("Cn²", "cn2", "大气窗口（10 分钟）"),
+        ("作用距离", "distance", "参数表"),
+        ("入射方向", "direction", "参数表"),
+        ("功率档位", "power", "参数表（档位代号）"),
+        ("风机配置", "fan", "参数表"),
+        ("精跟踪", "tracking", "参数表"),
+        ("待机方式", "standby", "参数表"),
+        ("记录帧数", "frames", "靶板仪解析"),
+        ("数据质量", "quality", "解析自动检查"),
+    )
+    coverage_rows = []
+    for label, key, source in coverage_specs:
+        filled = _field_filled(rows, key)
+        coverage_rows.append([label, filled, total - filled, pct(filled / total) if total else "—", source])
+    body.append(
+        table(
+            ["字段", "有效", "缺失/未记录", "覆盖率", "来源"],
+            coverage_rows,
+            numeric={1, 2, 3},
+            caption="各字段的有效记录与缺失情况（相对全部记录）",
+            compact=True,
+        )
+    )
+    if day_groups:
+        day_headers = ["日期", "记录数"] + [label for _key, label, _unit in TARGET_METRICS]
+        day_rows = [
+            [name, len(day_groups[name])]
+            + [len(_metric_values(day_groups[name], key)) for key, *_rest in TARGET_METRICS]
+            for name in sorted(day_groups, key=lambda name: (name == UNKNOWN, name))
+        ]
+        day_rows.append(["合计", total] + [len(_metric_values(rows, key)) for key, *_rest in TARGET_METRICS])
+        body.append(
+            table(
+                day_headers,
+                day_rows,
+                numeric=set(range(1, len(day_headers))),
+                caption="按试验日统计的功率指标有效数（日期取自试验编号前缀，末行为合计）",
+                compact=True,
+                total_row=True,
+            )
+        )
+    body.append(
+        "<p>靶板仪每次采集存为一个二维矩阵：2048 行对应探测器像元，列数即帧数（N 帧），"
+        "帧率未记录，所以平台期长度、起升沿与下降沿一律以帧号计。解析步骤为："
+        "① 逐列估计基线，取该列低分位背景作为零点并扣除；② 对扣除基线后的帧总强度序列求峰值，"
+        "按峰值的一定比例设定平台阈值，连续越过阈值的区间记为平台期；"
+        "③ 平台相对功率取平台期内帧总强度的中位，平台期峰值相对密度取平台期内单帧密度的最大值；"
+        "④ 平台功率变异系数为平台期内帧总强度的标准差与均值之比；"
+        "⑤ 光束二阶矩半径与主瓣质心抖动由平台期各帧的二阶矩与质心计算后取中位；"
+        "⑥ 起升沿、下降沿为帧总强度首次越过上升阈值、回落到下降阈值的帧号；"
+        "⑦ 平台衰减比为平台结束后 20% 窗口与平台前 20% 窗口的功率中位之比。"
+        "以上全部是相对量，同一日内的不同试验尚可比，跨日的零点差异未校正。</p>"
+    )
+    body.append(
+        '<div class="callout warn"><strong>混叠提示</strong>：日期、作用距离、批次与风机配置是成组变化的——'
+        "200 m 仅出现在 20261009、600 m 仅出现在 20261010、1000 m 仅出现在 20261012，距离与日期完全混叠。"
+        "不同日期之间的零点差异（背景电平、曝光与增益设置）使平台功率的绝对值不可直接比较，"
+        "跨日只比较同一指标内部的相对高低与离散程度。</div>"
+    )
+
+    # ---- 2. 概况 ----
+    body.append('<h2 id="tp2">2. 靶板功率概况</h2>')
+    body.append(
+        "<p>六个指标描述同一段平台期的不同侧面：平台相对功率是该段帧总强度的中位，"
+        "峰值相对密度是平台期内单帧密度的最大值，功率波动 CV 反映平台期内的相对起伏，"
+        "光束二阶矩半径与主瓣质心抖动描述光斑的大小与稳定度，平台衰减比描述平台结束后的回落程度。"
+        "下表先给总体分布，再按试验日与作用距离分组观察。</p>"
+    )
+    summary_rows = []
+    for key, label, unit in TARGET_METRICS:
+        values = _metric_values(rows, key)
+        summary_rows.append(
+            [
+                label,
+                len(values),
+                num(median_or_none(values), 3),
+                num(quartile_range(values), 3),
+                num(min(values), 3) if values else "—",
+                num(max(values), 3) if values else "—",
+                unit or "相对单位",
+            ]
+        )
+    body.append(
+        table(
+            ["功率指标", "n", "中位", "四分位距", "最小", "最大", "单位"],
+            summary_rows,
+            numeric={1, 2, 3, 4, 5},
+            caption="六个功率指标的总体分布（四分位距需至少 3 个有效值）",
+        )
+    )
+    for key, label, unit in TARGET_METRICS:
+        groups: dict[str, list[tuple[str, float]]] = defaultdict(list)
+        for row in rows:
+            value = _to_float(row.get(key))
+            if value is None:
+                continue
+            groups[_row_day(row)].append((str(row.get("id") or ""), value))
+        if not groups:
+            body.append(f'<p class="note">{esc(label)}：没有任何记录解析出该指标，本节不出图。</p>')
+            continue
+        ordered = {name: groups[name] for name in sorted(groups, key=lambda name: (name == UNKNOWN, name))}
+        values = [value for items in ordered.values() for _id, value in items]
+        suffix = f" {unit}" if unit else ""
+        body.append(
+            figure(
+                category_scatter(
+                    ordered,
+                    title=f"{label}按试验日的分布",
+                    x_label="试验日",
+                    y_label=_axis_text(label, unit),
+                    unit=unit,
+                ),
+                f"{label}：n = {len(values)}；中位 {num(median_or_none(values), 3)}{suffix}。"
+                "同日内的点按类别等距排布，横向抖动仅用于避免重叠；颜色与横轴都只是分组，不构成时间趋势。",
+            )
+        )
+    body.append("<h3>按作用距离分组</h3>")
+    body.append(
+        "<p>距离只有少数几档，且与日期完全混叠（见第 1 节）。下面的分组只用于看同一档距离内的离散程度，"
+        "不代表距离本身的效应。</p>"
+    )
+    for key in ("plateau", "cv", "jitter"):
+        label = _metric_label(key)
+        unit = _metric_unit(key)
+        distance_groups: dict[str, list[tuple[str, float]]] = defaultdict(list)
+        for row in rows:
+            value = _to_float(row.get(key))
+            if value is None:
+                continue
+            distance_groups[_distance_label(row.get("distance"))].append((str(row.get("id") or ""), value))
+        if not distance_groups:
+            continue
+        ordered = {name: distance_groups[name] for name in sorted(distance_groups, key=_distance_sort_key)}
+        values = [value for items in ordered.values() for _id, value in items]
+        body.append(
+            figure(
+                category_scatter(
+                    ordered,
+                    title=f"{label}按作用距离的分布",
+                    x_label="作用距离",
+                    y_label=_axis_text(label, unit),
+                    unit=unit,
+                ),
+                f"{label}：n = {len(values)}；各组内点的纵向位置即指标值，横向抖动仅用于避免重叠。",
+            )
+        )
+
+    # ---- 3. 与大气的关系 ----
+    body.append('<h2 id="tp3">3. 与大气环境的关系</h2>')
+    body.append(
+        "<p>大气五个通道（风速、气温、相对湿度、能见度、Cn²）取试验时刻前后各 10 分钟窗口内的中位。"
+        "下表把六个功率指标与五个通道两两配对，样本按对剔除，少于 6 对时不给 ρ。"
+        "这些系数只是同步性描述：试验条件并非随机分配，通道之间本身也高度相关。</p>"
+    )
+    corr_cache: dict[tuple[str, str], tuple[float, float, int] | None] = {}
+    corr_rows = []
+    for key, label, _unit in TARGET_METRICS:
+        for ch_key, ch_label, _ch_unit, _digits in TARGET_CHANNELS:
+            xs, ys = _clean_pairs([(_to_float(row.get(ch_key)), _to_float(row.get(key))) for row in rows])
+            result = _spearman(xs, ys)
+            corr_cache[(key, ch_key)] = result
+            if result is None:
+                corr_rows.append([label, ch_label, len(xs), "—", "样本不足"])
+            else:
+                rho, p_value, count = result
+                corr_rows.append([label, ch_label, count, num(rho, 3), p_phrase(p_value)])
+    body.append(
+        table(
+            ["功率指标", "大气通道", "n", "Spearman ρ", "p 短语"],
+            corr_rows,
+            numeric={2, 3},
+            caption="功率指标与大气通道的 Spearman 秩相关（成对剔除，少于 6 对不计算）",
+            compact=True,
+        )
+    )
+    body.append(
+        '<p class="note">表中共 '
+        f"{len(TARGET_METRICS) * len(TARGET_CHANNELS)} 对组合，每对单独检验且未做多重比较校正，"
+        "个别较大的 ρ 很可能只是抽样波动。ρ 的方向与大小只用于提示后续需要复核的方向，"
+        "不能当成环境要素影响功率的证据。</p>"
+    )
+    day_index = {name: position for position, name in enumerate(sorted(day_groups))}
+    atmosphere_pairs = (
+        ("wind", "cv"),
+        ("wind", "jitter"),
+        ("temperature", "plateau"),
+        ("cn2", "peak_density"),
+    )
+    for ch_key, metric_key in atmosphere_pairs:
+        ch_label = _channel_label(ch_key)
+        ch_unit = _channel_unit(ch_key)
+        metric_label = _metric_label(metric_key)
+        metric_unit = _metric_unit(metric_key)
+        points = []
+        for row in rows:
+            x_value = _to_float(row.get(ch_key))
+            y_value = _to_float(row.get(metric_key))
+            if x_value is None or y_value is None:
+                continue
+            color = PALETTE[day_index.get(_row_day(row), 0) % len(PALETTE)]
+            points.append(
+                (
+                    x_value,
+                    y_value,
+                    f"{row.get('id')}｜{ch_label} {num(x_value, 2)}｜{metric_label} {num(y_value, 3)}",
+                    color,
+                )
+            )
+        if len(points) < 2:
+            body.append(f'<p class="note">{esc(ch_label)} × {esc(metric_label)}：成对样本不足，本节不出图。</p>')
+            continue
+        xs = [point[0] for point in points]
+        ys = [point[1] for point in points]
+        caption = f"{ch_label}与{metric_label}：n = {len(points)}；颜色区分试验日，虚线为最小二乘趋势。"
+        result = corr_cache.get((metric_key, ch_key))
+        if result is None:
+            caption += "有效样本不足 6 对，不计算 ρ。"
+        else:
+            caption += f"Spearman ρ = {num(result[0], 3)}，{p_phrase(result[1])}。"
+        body.append(
+            figure(
+                scatter(
+                    points,
+                    title=f"{ch_label}与{metric_label}",
+                    x_label=_axis_text(ch_label, ch_unit),
+                    y_label=_axis_text(metric_label, metric_unit),
+                    trend=linear_trend(xs, ys),
+                ),
+                caption,
+            )
+        )
+    body.append("<h3>按风机、精跟踪与作用距离分组</h3>")
+    body.append(
+        "<p>下表给出各分组内六个功率指标的中位与有效样本数（括号内为 n）。"
+        "分组维度与日期、批次成组变化，任意两组之间都同时存在多个差异；"
+        "表中不报告显著性检验，仅作描述。</p>"
+    )
+    group_specs = (
+        ("风机配置", lambda row: _fan_label(row.get("fan")), ("有风机", "无风机", UNKNOWN)),
+        ("精跟踪", lambda row: _tracking_label(row.get("tracking")), ("有精跟踪", "无精跟踪", UNKNOWN)),
+        ("作用距离", lambda row: _distance_label(row.get("distance")), None),
+    )
+    group_rows = []
+    for dimension, getter, order in group_specs:
+        buckets: dict[str, list[dict[str, object]]] = defaultdict(list)
+        for row in rows:
+            buckets[getter(row)].append(row)
+        if order is not None:
+            items = [(name, buckets[name]) for name in order if name in buckets]
+        else:
+            items = [(name, buckets[name]) for name in sorted(buckets, key=_distance_sort_key)]
+        for name, subset in items:
+            cells: list[object] = [dimension, name, len(subset)]
+            cells.extend(_median_cell(subset, key) for key, _label, _unit in TARGET_METRICS)
+            group_rows.append(cells)
+    group_headers = ["分组维度", "组别", "n"] + [_axis_text(label, unit) for _key, label, unit in TARGET_METRICS]
+    if group_rows:
+        body.append(
+            table(
+                group_headers,
+                group_rows,
+                numeric={2},
+                caption="按风机配置、精跟踪与作用距离分组的各功率指标中位（括号内为有效样本数）",
+                compact=True,
+            )
+        )
+    fan_cv: dict[str, list[float]] = {"有风机": [], "无风机": []}
+    for row in rows:
+        label = _fan_label(row.get("fan"))
+        value = _to_float(row.get("cv"))
+        if label in fan_cv and value is not None:
+            fan_cv[label].append(value)
+    if fan_cv["有风机"] and fan_cv["无风机"]:
+        text = (
+            f"<p>描述性对比：有风机组功率波动 CV 中位 {num(median_or_none(fan_cv['有风机']), 3)}"
+            f"（n={len(fan_cv['有风机'])}），无风机组 {num(median_or_none(fan_cv['无风机']), 3)}"
+            f"（n={len(fan_cv['无风机'])}）"
+        )
+        test = _mwu(fan_cv["有风机"], fan_cv["无风机"])
+        if test is not None:
+            text += f"；Mann-Whitney U = {num(test[0], 1)}，{p_phrase(test[1])}"
+        text += "。两组与日期、距离成组混叠，且未做多重比较校正，该比较只作描述。</p>"
+        body.append(text)
+
+    # ---- 4. 交互探索器 ----
+    body.append('<h2 id="tp4">4. 交互探索器</h2>')
+    body.append(
+        "<p>第 2、3 节的图与表固定了坐标轴，探索器可以自行改换横轴（五个大气通道、激光参数或试验日）"
+        "与纵轴（六个功率指标），并按日期、距离、风机筛选。"
+        "数据与脚本全部内嵌在本文件中，运行时不访问网络，也不含原始文件名；"
+        "数值横轴画最小二乘趋势线并给出 Spearman ρ，只显示 n 与 ρ，不提供 p 值。</p>"
+    )
+    x_options = "".join(
+        f'<option value="{esc(key)}">{esc(_axis_text(label, unit))}</option>'
+        for key, label, unit, _digits in TARGET_CHANNELS
+    )
+    x_options += (
+        '<option value="distance">作用距离 (m)</option>'
+        '<option value="fan">风机配置</option>'
+        '<option value="tracking">精跟踪</option>'
+        '<option value="direction">入射方向</option>'
+        '<option value="power">功率档位</option>'
+        '<option value="date">试验日</option>'
+    )
+    y_options = "".join(
+        f'<option value="{esc(key)}">{esc(_axis_text(label, unit))}</option>' for key, label, unit in TARGET_METRICS
+    )
+    day_options = '<option value="">全部日期</option>' + "".join(
+        f'<option value="{esc(name)}">{esc(name)}</option>' for name in observed_days
+    )
+    distance_numbers = sorted(
+        {value for value in (_to_float(row.get("distance")) for row in rows) if value is not None}
+    )
+    distance_options = '<option value="">全部距离</option>' + "".join(
+        f'<option value="{esc(_number_text(value))}">{esc(num(value, 0))} m</option>' for value in distance_numbers
+    )
+    fan_seen = {_fan_label(row.get("fan")) for row in rows}
+    fan_values = [name for name in ("有风机", "无风机", UNKNOWN) if name in fan_seen]
+    fan_options = '<option value="">全部风机配置</option>' + "".join(
+        f'<option value="{esc(name)}">{esc(name)}</option>' for name in fan_values
+    )
+    body.append(
+        '<div class="explorer">'
+        f'<label for="tp-x">X 轴<select id="tp-x">{x_options}</select></label>'
+        f'<label for="tp-y">Y 轴<select id="tp-y">{y_options}</select></label>'
+        f'<label for="tp-day">日期<select id="tp-day">{day_options}</select></label>'
+        f'<label for="tp-distance">作用距离<select id="tp-distance">{distance_options}</select></label>'
+        f'<label for="tp-fan">风机配置<select id="tp-fan">{fan_options}</select></label>'
+        "</div>"
+    )
+    body.append(
+        '<svg id="tp-svg" class="explorer-chart" viewBox="0 0 760 320" role="img" '
+        'aria-label="靶板功率指标的交互散点图">'
+        '<rect x="68" y="20" width="674" height="242" fill="#fbfcfd" stroke="#e6ebf0"/>'
+        '<text x="405" y="150" text-anchor="middle" font-size="13" fill="#5d6b7a">'
+        "交互图表需要启用 JavaScript；静态结果见第 2、3 节。</text></svg>"
+    )
+    body.append('<div id="tp-summary" class="note">交互式摘要将在页面脚本运行后显示。</div>')
+    body.append(
+        '<noscript><p class="note">当前浏览器未启用 JavaScript：探索器保持空白，'
+        "请使用第 2、3 节的静态图与统计表。</p></noscript>"
+    )
+    explorer_rows = []
+    for position, row in enumerate(rows):
+        record: dict[str, object] = {
+            "id": str(row.get("id") or f"记录{position + 1}"),
+            "date": _row_day(row),
+            "power": str(row.get("power") or UNKNOWN),
+            "direction": str(row.get("direction") or UNKNOWN),
+            "fan": _fan_label(row.get("fan")),
+            "tracking": _tracking_label(row.get("tracking")),
+            "distance": _to_float(row.get("distance")),
+            "wind": _to_float(row.get("wind")),
+            "temperature": _to_float(row.get("temperature")),
+            "humidity": _to_float(row.get("humidity")),
+            "visibility": _to_float(row.get("visibility")),
+            "cn2": _to_float(row.get("cn2")),
+        }
+        for key, _label, _unit in TARGET_METRICS:
+            record[key] = _to_float(row.get(key))
+        explorer_rows.append(record)
+    body.append(f'<script id="tp-data" type="application/json">{_json_block(explorer_rows)}</script>')
+    body.append(f"<script>{TP_EXPLORER_JS}</script>")
+
+    # ---- 5. 小结 ----
+    body.append('<h2 id="tp5">5. 小结与局限</h2>')
+    bullets: list[str] = []
+    bullets.append(
+        f"本报告共 {total} 次靶板记录，覆盖 {len(observed_days)} 个试验日；"
+        f"{len(plateau_values)} 次解析出平台相对功率，{len(_metric_values(rows, 'cv'))} 次得到功率波动 CV。"
+        "功率为相对单位，跨日零点差异未校正。"
+    )
+    if fan_cv["有风机"] and fan_cv["无风机"]:
+        bullets.append(
+            f"有风机组的功率波动 CV 中位 {num(median_or_none(fan_cv['有风机']), 3)}"
+            f"（n={len(fan_cv['有风机'])}），无风机组 {num(median_or_none(fan_cv['无风机']), 3)}"
+            f"（n={len(fan_cv['无风机'])}）；两组的日期与距离构成不同，差异不能单独归因于气流。"
+        )
+    tracking_plateau: dict[str, list[float]] = defaultdict(list)
+    for row in rows:
+        label = _tracking_label(row.get("tracking"))
+        value = _to_float(row.get("plateau"))
+        if value is not None:
+            tracking_plateau[label].append(value)
+    if tracking_plateau.get("有精跟踪") and tracking_plateau.get("无精跟踪"):
+        bullets.append(
+            f"精跟踪组（n={len(tracking_plateau['有精跟踪'])}）平台相对功率中位 "
+            f"{num(median_or_none(tracking_plateau['有精跟踪']), 3)}，未开启精跟踪组"
+            f"（n={len(tracking_plateau['无精跟踪'])}）为 "
+            f"{num(median_or_none(tracking_plateau['无精跟踪']), 3)}；"
+            f"另有 {len(tracking_plateau.get(UNKNOWN, []))} 次未记录精跟踪状态，组间差异只在标注子集上成立。"
+        )
+    distance_plateau: dict[float, list[float]] = defaultdict(list)
+    for row in rows:
+        distance = _to_float(row.get("distance"))
+        value = _to_float(row.get("plateau"))
+        if distance is not None and value is not None:
+            distance_plateau[distance].append(value)
+    usable = [(distance, values) for distance, values in sorted(distance_plateau.items()) if len(values) >= 2]
+    if len(usable) >= 2:
+        first_distance, first_values = usable[0]
+        last_distance, last_values = usable[-1]
+        bullets.append(
+            f"平台相对功率中位在 {num(first_distance, 0)} m 为 "
+            f"{num(median_or_none(first_values), 3)}（n={len(first_values)}），在 "
+            f"{num(last_distance, 0)} m 为 {num(median_or_none(last_values), 3)}"
+            f"（n={len(last_values)}）；但距离与日期完全混叠"
+            "（200 m 仅 20261009、600 m 仅 20261010、1000 m 仅 20261012），"
+            "这一差异同时包含日期、批次与零点差异。"
+        )
+    day_medians = [(name, median_or_none(_metric_values(day_groups[name], "plateau"))) for name in observed_days]
+    day_medians = [(name, value) for name, value in day_medians if value is not None]
+    if len(day_medians) >= 2:
+        highest = max(day_medians, key=lambda pair: pair[1])
+        lowest = min(day_medians, key=lambda pair: pair[1])
+        bullets.append(
+            f"各日平台相对功率中位最高为 {highest[0]}（{num(highest[1], 3)}），"
+            f"最低为 {lowest[0]}（{num(lowest[1], 3)}）；"
+            "这一比较只在相对意义上成立，不同日期的零点与曝光设置不同。"
+        )
+    scored = [
+        (abs(result[0]), metric_key, ch_key, result)
+        for (metric_key, ch_key), result in corr_cache.items()
+        if result is not None
+    ]
+    if scored:
+        scored.sort(key=lambda item: -item[0])
+        _rho_abs, metric_key, ch_key, result = scored[0]
+        bullets.append(
+            f"在可计算的 {len(scored)} 对组合中，|ρ| 最大的是{_metric_label(metric_key)}与"
+            f"{_channel_label(ch_key)}（ρ = {num(result[0], 3)}，n = {result[2]}，"
+            f"{p_phrase(result[1])}）；这只是一次未校正的观察，不能据此认定该环境要素影响功率。"
+        )
+    body.append("<ul>" + "".join(f"<li>{esc(text)}</li>" for text in bullets) + "</ul>")
+    body.append(
+        '<div class="callout warn"><strong>局限</strong>：'
+        "① 靶板功率未标定，所有数值都是同一采集链路的相对量，不能换算成绝对功率或功率密度；"
+        "② 帧率未记录，起升/下降沿只能以帧号表示，跨设备无法换算成时间；"
+        "③ 样本量小、分组不均，ρ 只在不少于 6 对时给出，p 值未做多重比较校正；"
+        "④ 日期、距离、批次与风机配置成组变化，距离与日期完全混叠，任何组间差异都不可归因于单一因素；"
+        "⑤ 大气值是点位观测的窗口中位，与靶面处的局地条件可能不同；"
+        "⑥ 本报告只做描述，不推断因果。"
+        "</div>"
+    )
+    body.append(
+        '<div class="appendix"><ul>'
+        "<li><strong>相对单位</strong>：平台相对功率与峰值相对密度取自同一采集链路的帧总强度，"
+        "未做功率计标定，数值只在本次数据内部可比。</li>"
+        "<li><strong>帧号口径</strong>：帧率未记录，平台期长度、起升沿与下降沿统一以帧号计。</li>"
+        "<li><strong>相关系数</strong>：Spearman 秩相关，成对剔除，至少 6 对才计算，p 值未校正。</li>"
+        "<li><strong>分组</strong>：风机、精跟踪按参数表文本归一为有 / 无 / 未记录；距离取参数表数值。</li>"
+        "</ul></div>"
+    )
+    body.append(
+        f'<p class="note">报告由 {esc(GENERATED_BY)} 生成于 {esc(generated.strftime("%Y-%m-%d %H:%M"))}；'
+        "图表与交互脚本全部内联，可离线打开与打印。正文只出现试验编号，不含原始文件名与绝对路径。</p>"
+    )
+
+    subtitle = (
+        f"{'、'.join(days) if days else '未标注日期'}｜{total} 次靶板记录｜"
+        f"{len(observed_days)} 个试验日｜生成于 {generated.strftime('%Y-%m-%d %H:%M')}"
+    )
+    return document(
+        "小系统靶板功率与大气环境",
+        esc(subtitle),
+        "".join(body),
+        footer="口径：靶板功率一律为相对值（任意单位），未标定；统计为描述性，不推断因果。",
     )
 
 

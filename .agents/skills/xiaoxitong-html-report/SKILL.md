@@ -52,7 +52,7 @@ uv run python -m data_mining.xiaoxitong.run_all --root <试验数据根> --atm-r
 2. **功率脱敏**：正文、SVG 标注、CSV、内嵌 JSON 只出现档位代号（标准功率 / 低功率），不得出现原始瓦数（`500W`、`5000W`、`W/cm2` 等）。靶板功率只有相对值（任意单位），不得暗示已标定。
 3. **不泄露路径**：不打印绝对路径或原始文件名；只出现试验编号（`YYYYMMDD-NN`）。
 4. **中文正文，描述性统计**：n≥6 才给 Spearman ρ；不做多重比较校正；不推断因果；p 值不得写成 `p = <...`（统一用 `p_phrase`）。
-5. **原始数据只读**：`data/` 是符号链接（→ `E:\Data\data-mining`），不复制、不改动；派生缓存写 `试验报告/.cache/{atm,brightness,target_power}/`。
+5. **原始数据只读**：`data/` 是符号链接（→ `E:\Data\data-mining`），不复制、不改动。派生缓存分两处：大气分钟缓存走 `--cache-dir`（默认 `data/小系统/试验报告/.cache/atm`），亮度与靶板功率缓存写在输出目录下 `<out>/.cache/{brightness,target_power}`（默认即 `试验报告/html/.cache/…`）。
 6. **不改既有报告结构**：新增内容用新报告编号与新控件前缀（如 `tp-`），不要复用 `px-`；`category_scatter` 等共享函数的默认输出必须保持不变。
 
 ## 新增一份报告
@@ -88,6 +88,7 @@ uv run python -m data_mining.xiaoxitong.run_all
 - **键名口径**：`brightness.to_row` / `target_power.to_row` 是中文 CSV 键；给 HTML 用 `to_report_row`（英文键）。
 - **共享变量**：`run_all.py` 的 `days` 与 `channels` 必须在 02/03/04 之前统一计算，不要在单个报告块里重新定义。
 - **pandas**：`Timestamp.to_pydatetime()` 本机抛 `SystemError`，用 `to_dt()`；`itertuples()` 不能取中文列名，用 `zip()`。
+- **缓存位置不统一**：`run_all` 里大气缓存跟 `--cache-dir` 走，亮度/靶板功率缓存在 `<out>/.cache/` 下。找缓存先看这两处，别只看 `试验报告/.cache/`。
 - **全仓测试**：`uv run pytest tests/` 有 5 个既有环境相关失败，与本功能无关，不要修。
 
 ## 参考
